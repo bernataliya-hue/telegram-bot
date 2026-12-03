@@ -1190,7 +1190,7 @@ def get_game_rules(game_name: str, game_date: str = None):
     if is_weekday:
         return WEEKDAY_GAME_RULES
 
-    city_rules = "18:00 – сбор и объяснение правил\n18:30 – начало игр\n\n"
+    city_rules = "19:30 – сбор игроков и объяснение правил\n19:45 – начало игр\n\n"
     rating_rules = "19:00 – начало игр\n\n"
 
     if "Рейтинговая игра" in game_name:
