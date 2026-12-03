@@ -136,7 +136,7 @@ class BotRegressionTests(unittest.IsolatedAsyncioTestCase):
                   message=NS(answer=AsyncMock(), edit_reply_markup=AsyncMock()))
 
     def test_weekday_city_mafia_reminder_uses_city_schedule(self):
-        self.ns['execute_query'] = Mock(return_value=None)
+        self.ns['execute_query'] = Mock(return_value=('19:00', '19:30'))
         text = self.ns['reminder_game_text']('🏙️Городская мафия', '03.12.2026')
         self.assertEqual(
             text,

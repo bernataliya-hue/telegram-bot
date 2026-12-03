@@ -1173,6 +1173,8 @@ def is_weekday_game(game_date: str) -> bool:
 
 
 def get_game_rules(game_name: str, game_date: str = None):
+    if "Городская мафия" in game_name:
+        return CITY_GAME_RULES
     if game_date:
         custom_times = execute_query(
             """SELECT gathering_time, start_time FROM games
@@ -1185,8 +1187,6 @@ def get_game_rules(game_name: str, game_date: str = None):
                 f"{custom_times[0]} – сбор и объяснение правил\n"
                 f"{custom_times[1]} – начало игр\n\n"
             )
-    if "Городская мафия" in game_name:
-        return CITY_GAME_RULES
     is_weekday = is_weekday_game(game_date)
     if "Спортивная мафия для новичков" in game_name:
         return WEEKDAY_SPORT_BEGINNER_RULES if is_weekday else WEEKEND_SPORT_BEGINNER_RULES
