@@ -938,10 +938,10 @@ def reminder_games_keyboard(games):
 def reminder_text(games):
     blocks = [reminder_game_text(game_name, game_date) for _, game_name, game_date in games]
     return (
-        "Всем привет! 👋\n"
+        "Привет! 👋\n"
         "Напоминаем, что на этой неделе в Тайной комнате будут проходить следующие игры:\n\n"
         + "\n\n".join(blocks)
-        + "\n\nвыбери игру для записи👇"
+        + "\n\nВыбери игру для записи👇"
     )
 
 
