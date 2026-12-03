@@ -919,8 +919,9 @@ def reminder_game_text(game_name: str, game_date: str) -> str:
     for both kinds of records, so the weekday is restored when possible.
     """
     rules = get_game_rules(game_name, game_date).strip()
-    rules = rules.replace("сбор и объяснение правил", "сбор игроков")
-    rules = rules.replace("сбор игроков и объяснение правил", "сбор игроков")
+    if "Городская мафия" not in game_name:
+        rules = rules.replace("сбор и объяснение правил", "сбор игроков")
+        rules = rules.replace("сбор игроков и объяснение правил", "сбор игроков")
     return f"{format_reminder_game_date(game_date)} {game_name}\n{rules}"
 
 
@@ -938,10 +939,10 @@ def reminder_games_keyboard(games):
 def reminder_text(games):
     blocks = [reminder_game_text(game_name, game_date) for _, game_name, game_date in games]
     return (
-        "Всем привет! 👋\n"
+        "Привет! 👋\n"
         "Напоминаем, что на этой неделе в Тайной комнате будут проходить следующие игры:\n\n"
         + "\n\n".join(blocks)
-        + "\n\nвыбери игру для записи👇"
+        + "\n\nВыбери игру для записи👇"
     )
 
 
@@ -1157,6 +1158,7 @@ async def is_game_full(game_id: int, game_name: str, user_id: int) -> bool:
     return len(registered_ids) >= limit
 
 WEEKDAY_GAME_RULES = "19:00 – сбор и объяснение правил\n19:30 – начало игр\n\n"
+CITY_GAME_RULES = "19:30 – сбор игроков и объяснение правил\n19:45 – начало игр\n\n"
 WEEKDAY_SPORT_GAME_RULES = "19:30 – сбор игроков\n19:45 – начало игр\n\n"
 WEEKDAY_SPORT_BEGINNER_RULES = "19:00 – сбор игроков и объяснение правил\n19:30 – начало игр\n\n"
 WEEKEND_SPORT_GAME_RULES = "18:00 – сбор игроков\n18:15 – начало игр\n\n"
@@ -1171,6 +1173,8 @@ def is_weekday_game(game_date: str) -> bool:
 
 
 def get_game_rules(game_name: str, game_date: str = None):
+    if "Городская мафия" in game_name:
+        return CITY_GAME_RULES
     if game_date:
         custom_times = execute_query(
             """SELECT gathering_time, start_time FROM games
@@ -1191,13 +1195,10 @@ def get_game_rules(game_name: str, game_date: str = None):
     if is_weekday:
         return WEEKDAY_GAME_RULES
 
-    city_rules = "19:30 – сбор игроков и объяснение правил\n19:45 – начало игр\n\n"
     rating_rules = "19:00 – начало игр\n\n"
 
     if "Рейтинговая игра" in game_name:
         return rating_rules
-    elif "Городская мафия" in game_name:
-        return city_rules
     return "\n"
 
 def get_game_cost(game_name):

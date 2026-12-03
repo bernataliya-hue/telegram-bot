@@ -107,6 +107,7 @@ class BotRegressionTests(unittest.IsolatedAsyncioTestCase):
             'database': NS(get_connection=lambda: Connection(self.db)),
             'datetime': datetime, 'logging': logging, 'parse_date': parse_date,
             'stored_game_date': stored_game_date, 'display_game_date': display_game_date,
+            'format_reminder_game_date': display_game_date,
             'game_choice_label': game_choice_label, 'match_game_label': match_game_label,
             'LEGACY_GAME_YEAR': 2026,
             'PLATFORM_TELEGRAM': 'telegram', 'PLATFORM_VK': 'vk', 'PLATFORM_MANUAL': PLATFORM_MANUAL,
@@ -133,6 +134,16 @@ class BotRegressionTests(unittest.IsolatedAsyncioTestCase):
     def callback(self, data):
         return NS(data=data, from_user=NS(id=42), answer=AsyncMock(),
                   message=NS(answer=AsyncMock(), edit_reply_markup=AsyncMock()))
+
+    def test_weekday_city_mafia_reminder_uses_city_schedule(self):
+        self.ns['execute_query'] = Mock(return_value=('19:00', '19:30'))
+        text = self.ns['reminder_game_text']('🏙️Городская мафия', '03.12.2026')
+        self.assertEqual(
+            text,
+            'Чт 03.12 🏙️Городская мафия\n'
+            '19:30 – сбор игроков и объяснение правил\n'
+            '19:45 – начало игр',
+        )
 
     async def test_old_registration_buttons_reject_deleted_and_past_games(self):
         for handler, payload in [('callback_reg', 'reg_1'), ('callback_thinking_reminder_yes', 'thinkrem_yes_1')]:
