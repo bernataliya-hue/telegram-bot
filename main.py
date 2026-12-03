@@ -906,6 +906,7 @@ def registered_reminder_keyboard(game_id: int):
     builder = InlineKeyboardBuilder()
     builder.button(text="⏰Опоздаю", callback_data=f"late_{game_id}")
     builder.button(text="❌Отменить запись", callback_data=f"cancelreg_{game_id}")
+    builder.button(text="🤔Думаю", callback_data=f"think_{game_id}")
     builder.adjust(2)
     return builder.as_markup()
 
@@ -917,7 +918,155 @@ def reminder_game_text(game_name: str, game_date: str) -> str:
     games store the already formatted value.  Reminders should look identical
     for both kinds of records, so the weekday is restored when possible.
     """
-    return f"{format_reminder_game_date(game_date)} {game_name}\n{get_game_rules(game_name, game_date).strip()}"
+    rules = get_game_rules(game_name, game_date).strip()
+    rules = rules.replace("сбор и объяснение правил", "сбор игроков")
+    rules = rules.replace("сбор игроков и объяснение правил", "сбор игроков")
+    return f"{format_reminder_game_date(game_date)} {game_name}\n{rules}"
+
+
+def reminder_games_keyboard(games):
+    builder = InlineKeyboardBuilder()
+    for game_id, game_name, game_date in games:
+        builder.button(
+            text=f"{format_reminder_game_date(game_date)} {game_name}",
+            callback_data=f"reminder_select_{game_id}",
+        )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def reminder_text(games):
+    blocks = [reminder_game_text(game_name, game_date) for _, game_name, game_date in games]
+    return (
+        "Всем привет! 👋\n"
+        "Напоминаем, что на этой неделе в Тайной комнате будут проходить следующие игры:\n\n"
+        + "\n\n".join(blocks)
+    )
+
+
+def reminder_action_rows(existing_markup, selected_game_id, actions=None):
+    rows = []
+    for row in (existing_markup.inline_keyboard if existing_markup else []):
+        is_selected_game_row = any(
+            button.callback_data == f"reminder_select_{selected_game_id}"
+            or (
+                button.callback_data
+                and button.callback_data.startswith("reminder_action_")
+                and button.callback_data.endswith(f"_{selected_game_id}")
+            )
+            for button in row
+        )
+        if is_selected_game_row:
+            if actions:
+                rows.append([
+                    types.InlineKeyboardButton(
+                        text=label,
+                        callback_data=f"reminder_action_{action}_{selected_game_id}",
+                    )
+                    for action, label in actions
+                ])
+        else:
+            rows.append(row)
+    return types.InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+@dp.callback_query(F.data.startswith("reminder_select_"))
+async def reminder_select_callback(callback: types.CallbackQuery):
+    game_id = int(callback.data.rsplit("_", 1)[1])
+    if not fetch_available_game(game_id):
+        await callback.answer("Игра уже недоступна.", show_alert=True)
+        return
+    registration = execute_query(
+        "SELECT status FROM registrations WHERE user_id=%s AND game_id=%s",
+        (telegram_internal_user_id(callback.from_user), game_id), fetchone=True,
+    )
+    is_registered = bool(registration and registration[0] == "registered")
+    actions = (
+        [("late", "⏰Опоздаю"), ("cancel", "❌Отменить запись"), ("think", "🤔Думаю")]
+        if is_registered else
+        [("register", "📝Записаться"), ("think", "🤔Думаю"), ("decline", "❌Отказаться от игры")]
+    )
+    markup = reminder_action_rows(callback.message.reply_markup, game_id, actions)
+    if markup is None:
+        await callback.answer("Не удалось найти выбранную игру.", show_alert=True)
+        return
+    await callback.message.edit_reply_markup(reply_markup=markup)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("reminder_action_"))
+async def reminder_action_callback(callback: types.CallbackQuery):
+    _, _, action, raw_game_id = callback.data.split("_", 3)
+    game_id = int(raw_game_id)
+    user_id = telegram_internal_user_id(callback.from_user)
+    game = fetch_available_game(game_id)
+    if not game:
+        await callback.answer("Игра не найдена или уже недоступна.", show_alert=True)
+        return
+    game_name, game_date = game
+    user = execute_query(
+        "SELECT first_name, last_name, mafia_nick FROM users WHERE user_id=%s",
+        (user_id,), fetchone=True,
+    )
+    if action == "register":
+        age_row = execute_query("SELECT age FROM users WHERE user_id=%s", (user_id,), fetchone=True)
+        rejection = get_registration_age_rejection(game_name, age_row[0] if age_row else None)
+        if rejection:
+            await callback.answer(rejection, show_alert=True)
+            return
+        if await is_game_full(game_id, game_name, user_id):
+            await callback.answer("На игру больше нельзя записаться.", show_alert=True)
+            return
+        execute_query("DELETE FROM thinking_players WHERE user_id=%s AND game_id=%s", (user_id, game_id))
+        execute_query(
+            """INSERT INTO registrations (user_id, game_id, status, is_late)
+               VALUES (%s, %s, 'registered', FALSE)
+               ON CONFLICT (user_id, game_id) DO UPDATE SET status='registered', is_late=FALSE,
+               registered_at=CASE WHEN registrations.status='registered'
+                                   THEN registrations.registered_at ELSE clock_timestamp() END""",
+            (user_id, game_id),
+        )
+        await unmark_late(user_id, game_id)
+        if user:
+            await notify_admin(f"Новая запись: {user[0]} {user[1]} ({user[2]}) на {display_game_date(game_date)} {game_name}")
+        answer = "Запись подтверждена! 😊"
+    elif action == "think":
+        newly_marked = await mark_thinking(user_id, game_id)
+        if newly_marked and user:
+            await notify_admin(f"🤔Игрок думает: {user[0]} {user[1]} ({user[2]}) на {display_game_date(game_date)} {game_name}")
+        answer = "Отметили «думаю». Запись отменена, место освобождено."
+    elif action == "late":
+        registered = execute_query(
+            "SELECT 1 FROM registrations WHERE user_id=%s AND game_id=%s AND status='registered'",
+            (user_id, game_id), fetchone=True,
+        )
+        if not registered:
+            await callback.answer("Сначала нужно записаться на игру.", show_alert=True)
+            return
+        await mark_late(user_id, game_id)
+        if user:
+            await notify_admin(f"⏰Опоздает: {user[0]} {user[1]} ({user[2]}) на {game_date} {game_name}")
+        answer = "Отметили, что вы опоздаете ⏰"
+    elif action in {"cancel", "decline"}:
+        execute_query(
+            """INSERT INTO registrations (user_id, game_id, status) VALUES (%s, %s, 'declined')
+               ON CONFLICT (user_id, game_id) DO UPDATE SET status='declined'""",
+            (user_id, game_id),
+        )
+        execute_query("DELETE FROM thinking_players WHERE user_id=%s AND game_id=%s", (user_id, game_id))
+        await unmark_late(user_id, game_id)
+        if user:
+            label = "Отмена записи" if action == "cancel" else "Отказ от игры"
+            await notify_admin(f"❌{label}: {user[0]} {user[1]} ({user[2]}) на {game_date} {game_name}")
+        answer = "Запись отменена." if action == "cancel" else "Спасибо за ответ!"
+    else:
+        await callback.answer("Неизвестное действие.", show_alert=True)
+        return
+
+    await callback.message.edit_reply_markup(
+        reply_markup=reminder_action_rows(callback.message.reply_markup, game_id)
+    )
+    await callback.answer(answer, show_alert=True)
 
 def registered_reminder_text(game_name: str, game_date: str) -> str:
     return (f"Привет! Напоминаем, что ты записался на игру {format_reminder_game_date(game_date)} {game_name}.\n"
@@ -3109,56 +3258,18 @@ async def send_game_reminders(user_ids, game_ids):
             continue
         try:
             platform = detect_platform_by_user_id(uid)
-            previous_week_phrase = None
-            for game_id, g_name, g_date in games:
-                week_phrase = game_week_phrase(g_date)
-                if week_phrase != previous_week_phrase:
-                    intro = f"🔔 Привет! {week_phrase} в мафию:"
-                    if platform == PLATFORM_TELEGRAM:
-                        await bot.send_message(get_platform_user_id(uid), intro)
-                    else:
-                        await send_text_to_user(uid, intro)
-                    previous_week_phrase = week_phrase
-
-                registration = execute_query(
-                    "SELECT status FROM registrations WHERE user_id=%s AND game_id=%s",
-                    (uid, game_id), fetchone=True,
-                )
-                is_registered = bool(registration and registration[0] == 'registered')
-                is_thinking = bool(execute_query(
-                    "SELECT 1 FROM thinking_players WHERE user_id=%s AND game_id=%s",
-                    (uid, game_id), fetchone=True,
-                ))
-                if is_registered:
-                    reminder_text = registered_reminder_text(g_name, g_date)
-                    telegram_keyboard = registered_reminder_keyboard(game_id)
-                    vk_keyboard = vk_reminder_actions_keyboard(game_id, True)
-                elif is_thinking:
-                    reminder_text = thinking_reminder_text(g_name, g_date)
-                    telegram_keyboard = thinking_reminder_keyboard(game_id)
-                    vk_keyboard = vk_thinking_reminder_actions_keyboard(game_id)
-                else:
-                    reminder_text = reminder_game_text(g_name, g_date)
-                    telegram_keyboard = reminder_actions_keyboard(game_id)
-                    vk_keyboard = vk_reminder_actions_keyboard(game_id, False)
-                if platform == PLATFORM_TELEGRAM:
-                    await bot.send_message(
-                        get_platform_user_id(uid),
-                        reminder_text,
-                        reply_markup=telegram_keyboard,
-                    )
-                else:
-                    await send_text_to_user(
-                        uid,
-                        reminder_text,
-                        reply_markup=vk_keyboard,
-                    )
-
-            closing_text = "Записывайся на игры!\nБудем тебя ждать!😊"
             if platform == PLATFORM_TELEGRAM:
-                await bot.send_message(get_platform_user_id(uid), closing_text)
+                await bot.send_message(
+                    get_platform_user_id(uid),
+                    reminder_text(games),
+                    reply_markup=reminder_games_keyboard(games),
+                )
             else:
-                await send_text_to_user(uid, closing_text)
+                await send_text_to_user(
+                    uid,
+                    reminder_text(games),
+                    reply_markup=vk_reminder_selection_keyboard(games),
+                )
             count += 1
         except Exception as e:
             logging.error(f"Не удалось отправить напоминание {uid}: {e}")
@@ -3523,9 +3634,11 @@ def vk_thinking_reminder_actions_keyboard(game_id: int):
 def vk_reminder_actions_keyboard(game_id: int, is_registered: bool):
     keyboard = VkKeyboard(one_time=True)
     if is_registered:
+        keyboard.add_button("⏰Опоздаю", color=VkKeyboardColor.SECONDARY, payload={"command": "reminder_late", "game_id": game_id})
+        keyboard.add_line()
         keyboard.add_button("❌Отменить запись", color=VkKeyboardColor.SECONDARY, payload={"command": "reminder_cancel", "game_id": game_id})
         keyboard.add_line()
-        keyboard.add_button("⏰Опоздаю", color=VkKeyboardColor.SECONDARY, payload={"command": "reminder_late", "game_id": game_id})
+        keyboard.add_button("🤔Думаю", color=VkKeyboardColor.SECONDARY, payload={"command": "reminder_think", "game_id": game_id})
     else:
         keyboard.add_button("📝Записаться", color=VkKeyboardColor.SECONDARY, payload={"command": "reminder_register", "game_id": game_id})
         keyboard.add_line()
@@ -3534,6 +3647,19 @@ def vk_reminder_actions_keyboard(game_id: int, is_registered: bool):
         keyboard.add_button("❌Не приду", color=VkKeyboardColor.SECONDARY, payload={"command": "reminder_decline", "game_id": game_id})
     keyboard.add_line()
     keyboard.add_button("🏠В меню", color=VkKeyboardColor.SECONDARY, payload={"command": "main_menu"})
+    return keyboard.get_keyboard()
+
+
+def vk_reminder_selection_keyboard(games):
+    keyboard = VkKeyboard(one_time=True)
+    for index, (game_id, game_name, game_date) in enumerate(games):
+        if index:
+            keyboard.add_line()
+        keyboard.add_button(
+            f"{format_reminder_game_date(game_date)} {game_name}",
+            color=VkKeyboardColor.SECONDARY,
+            payload={"command": "reminder_select", "game_id": game_id},
+        )
     return keyboard.get_keyboard()
 
 
@@ -4758,6 +4884,24 @@ async def handle_vk_message(vk_user_id: int, text: str, payload_raw=None):
             return
 
         send_vk_message(vk_user_id, "Хорошо, оставили отметку «думаю» без изменений.", vk_main_menu_keyboard(internal_user_id))
+        return
+
+    if command == "reminder_select":
+        game_id = payload.get("game_id")
+        game = fetch_available_game(game_id) if isinstance(game_id, int) else None
+        if not game:
+            send_vk_message(vk_user_id, "Игра не найдена или уже недоступна.", vk_main_menu_keyboard(internal_user_id))
+            return
+        registration = execute_query(
+            "SELECT status FROM registrations WHERE user_id=%s AND game_id=%s",
+            (internal_user_id, game_id), fetchone=True,
+        )
+        is_registered = bool(registration and registration[0] == "registered")
+        send_vk_message(
+            vk_user_id,
+            reminder_game_text(game[0], game[1]),
+            vk_reminder_actions_keyboard(game_id, is_registered),
+        )
         return
 
     if command in {"reminder_register", "reminder_cancel", "reminder_late", "reminder_think", "reminder_decline"}:
