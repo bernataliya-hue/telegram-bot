@@ -919,8 +919,9 @@ def reminder_game_text(game_name: str, game_date: str) -> str:
     for both kinds of records, so the weekday is restored when possible.
     """
     rules = get_game_rules(game_name, game_date).strip()
-    rules = rules.replace("сбор и объяснение правил", "сбор игроков")
-    rules = rules.replace("сбор игроков и объяснение правил", "сбор игроков")
+    if "Городская мафия" not in game_name:
+        rules = rules.replace("сбор и объяснение правил", "сбор игроков")
+        rules = rules.replace("сбор игроков и объяснение правил", "сбор игроков")
     return f"{format_reminder_game_date(game_date)} {game_name}\n{rules}"
 
 
@@ -1157,6 +1158,7 @@ async def is_game_full(game_id: int, game_name: str, user_id: int) -> bool:
     return len(registered_ids) >= limit
 
 WEEKDAY_GAME_RULES = "19:00 – сбор и объяснение правил\n19:30 – начало игр\n\n"
+CITY_GAME_RULES = "19:30 – сбор игроков и объяснение правил\n19:45 – начало игр\n\n"
 WEEKDAY_SPORT_GAME_RULES = "19:30 – сбор игроков\n19:45 – начало игр\n\n"
 WEEKDAY_SPORT_BEGINNER_RULES = "19:00 – сбор игроков и объяснение правил\n19:30 – начало игр\n\n"
 WEEKEND_SPORT_GAME_RULES = "18:00 – сбор игроков\n18:15 – начало игр\n\n"
@@ -1183,6 +1185,8 @@ def get_game_rules(game_name: str, game_date: str = None):
                 f"{custom_times[0]} – сбор и объяснение правил\n"
                 f"{custom_times[1]} – начало игр\n\n"
             )
+    if "Городская мафия" in game_name:
+        return CITY_GAME_RULES
     is_weekday = is_weekday_game(game_date)
     if "Спортивная мафия для новичков" in game_name:
         return WEEKDAY_SPORT_BEGINNER_RULES if is_weekday else WEEKEND_SPORT_BEGINNER_RULES
@@ -1191,13 +1195,10 @@ def get_game_rules(game_name: str, game_date: str = None):
     if is_weekday:
         return WEEKDAY_GAME_RULES
 
-    city_rules = "19:30 – сбор игроков и объяснение правил\n19:45 – начало игр\n\n"
     rating_rules = "19:00 – начало игр\n\n"
 
     if "Рейтинговая игра" in game_name:
         return rating_rules
-    elif "Городская мафия" in game_name:
-        return city_rules
     return "\n"
 
 def get_game_cost(game_name):
