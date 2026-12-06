@@ -8,7 +8,7 @@ class BirthdayFormattingTests(unittest.TestCase):
         self.assertEqual(parse_vk_birth_date("5.9.1990"), "1990-09-05")
 
     def test_keeps_vk_birthday_when_year_is_hidden(self):
-        self.assertEqual(parse_vk_birth_date("05.09"), "05.09")
+        self.assertEqual(parse_vk_birth_date("05.09"), "1900-09-05")
 
     def test_formats_full_and_yearless_birthdays(self):
         self.assertEqual(display_birth_date("1990-09-05"), "05.09.1990")

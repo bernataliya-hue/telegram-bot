@@ -5,6 +5,7 @@ from psycopg2.extras import Json
 import datetime
 import logging
 from game_dates import parse_date, stored_game_date
+from birthday_formatting import birthday_year_is_known, parse_vk_birth_date
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
@@ -36,6 +37,7 @@ def init_db():
         mafia_nick TEXT,
         age INTEGER,
         birth_date TEXT,
+        birth_year_known BOOLEAN NOT NULL DEFAULT TRUE,
         telegram_username TEXT,
         vk_username TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -46,7 +48,17 @@ def init_db():
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS platform_user_id BIGINT")
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS vk_username TEXT")
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS birth_date TEXT")
+    cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS birth_year_known BOOLEAN NOT NULL DEFAULT TRUE")
     cursor.execute("ALTER TABLE users ALTER COLUMN birth_date TYPE TEXT USING birth_date::TEXT")
+    cursor.execute("SELECT user_id, birth_date FROM users WHERE birth_date IS NOT NULL AND birth_date !~ '^\\d{4}-\\d{2}-\\d{2}$'")
+    for user_id, raw_birth_date in cursor.fetchall():
+        normalized_birth_date = parse_vk_birth_date(raw_birth_date)
+        year_known = birthday_year_is_known(raw_birth_date)
+        if normalized_birth_date and year_known is not None:
+            cursor.execute(
+                "UPDATE users SET birth_date = %s, birth_year_known = %s WHERE user_id = %s",
+                (normalized_birth_date, year_known, user_id),
+            )
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS intro_prompts (
             platform TEXT NOT NULL,
