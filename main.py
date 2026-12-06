@@ -22,6 +22,7 @@ from reminder_formatting import format_reminder_game_date, game_week_phrase
 from player_of_month import PLAYER_TITLES, clamp_page, decorate_player_of_month
 from game_hosting import add_host_label, order_with_host_first, participant_number
 from club_members import format_club_member_label
+from birthday_formatting import display_birth_date, parse_vk_birth_date
 
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
@@ -302,7 +303,7 @@ def format_club_member_info(user_row) -> str:
         f"Фамилия: {last_name or 'не указана'}\n"
         f"Ник: {mafia_nick or 'не указан'}\n"
         f"Возраст: {age if age is not None else 'не указан'}\n"
-        f"Дата рождения: {birth_date.strftime('%d.%m.%Y') if birth_date else 'не указана'}\n"
+        f"Дата рождения: {display_birth_date(birth_date)}\n"
         f"Профиль: {profile_link}"
     )
 
@@ -1453,7 +1454,7 @@ async def save_telegram_profile(message: types.Message, state: FSMContext, birth
         mafia_nick=data['mafia_nick'],
         age=age,
         telegram_username=message.from_user.username,
-        birth_date=birth_date,
+        birth_date=birth_date.isoformat() if birth_date else None,
     )
     await notify_admin_about_new_user(
         platform=PLATFORM_TELEGRAM,
@@ -4305,13 +4306,29 @@ def handle_vk_profile_step(internal_user_id: int, vk_user_id: int, text: str, co
         first_name = vk_profile.get("first_name") or "Имя"
         last_name = vk_profile.get("last_name") or "Фамилия"
         vk_username = vk_profile.get("screen_name")
-        birth_date = None
-        if permitted:
-            raw_birth_date = vk_profile.get("bdate", "")
-            try:
-                birth_date = datetime.datetime.strptime(raw_birth_date, "%d.%m.%Y").date()
-            except (TypeError, ValueError):
-                pass
+        raw_birth_date = vk_profile.get("bdate") if permitted else None
+        birth_date = parse_vk_birth_date(raw_birth_date)
+        if permitted and not birth_date:
+            logging.warning(
+                "VK API did not return a usable bdate for user %s (field_present=%s)",
+                vk_user_id,
+                bool(raw_birth_date),
+            )
+            set_vk_state(
+                internal_user_id,
+                "awaiting_birth_date_manual",
+                mafia_nick=state.get("mafia_nick"),
+                age=state.get("age"),
+                first_name=first_name,
+                last_name=last_name,
+                vk_username=vk_username,
+            )
+            send_vk_message(
+                vk_user_id,
+                "VK не передал дату рождения боту. Введи её вручную в формате ДД.ММ.ГГГГ или ДД.ММ, если хочешь сохранить её.",
+                vk_back_keyboard(),
+            )
+            return True
 
         upsert_user(
             platform=PLATFORM_VK,
@@ -4333,6 +4350,29 @@ def handle_vk_profile_step(internal_user_id: int, vk_user_id: int, text: str, co
             "\n\n".join(message_parts),
             vk_main_menu_keyboard(internal_user_id),
         )
+        return True
+
+    if current == "awaiting_birth_date_manual":
+        manual_birth_date = parse_vk_birth_date(text.strip())
+        if not manual_birth_date:
+            send_vk_message(vk_user_id, "Введи дату как ДД.ММ.ГГГГ или ДД.ММ.", vk_back_keyboard())
+            return True
+        upsert_user(
+            platform=PLATFORM_VK,
+            platform_user_id=vk_user_id,
+            first_name=state.get("first_name"),
+            last_name=state.get("last_name"),
+            mafia_nick=state.get("mafia_nick"),
+            age=state.get("age"),
+            vk_username=state.get("vk_username"),
+            birth_date=manual_birth_date,
+        )
+        clear_vk_state(internal_user_id)
+        message_parts = []
+        if state.get("age") < 18:
+            message_parts.append(get_age_restriction_notice())
+        message_parts.append("Спасибо за знакомство! Теперь ты можешь записываться на игры и смотреть общие списки участников.")
+        send_vk_message(vk_user_id, "\n\n".join(message_parts), vk_main_menu_keyboard(internal_user_id))
         return True
 
     return False

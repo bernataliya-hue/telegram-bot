@@ -35,7 +35,7 @@ def init_db():
         last_name TEXT,
         mafia_nick TEXT,
         age INTEGER,
-        birth_date DATE,
+        birth_date TEXT,
         telegram_username TEXT,
         vk_username TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -45,7 +45,8 @@ def init_db():
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS platform TEXT DEFAULT 'telegram'")
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS platform_user_id BIGINT")
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS vk_username TEXT")
-    cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS birth_date DATE")
+    cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS birth_date TEXT")
+    cursor.execute("ALTER TABLE users ALTER COLUMN birth_date TYPE TEXT USING birth_date::TEXT")
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS intro_prompts (
             platform TEXT NOT NULL,
