@@ -25,6 +25,7 @@ from club_members import format_club_member_label
 from birthday_formatting import (
     birthday_day_month,
     birthday_reminder_due,
+    birthday_year_is_known,
     display_birth_date,
     parse_vk_birth_date,
 )
@@ -332,7 +333,7 @@ def fetch_club_members():
     return execute_query(
         """
         SELECT user_id, platform, platform_user_id, first_name, last_name, mafia_nick,
-               age, telegram_username, vk_username, birth_date
+               age, telegram_username, vk_username, birth_date, birth_year_known
         FROM users
         ORDER BY mafia_nick NULLS LAST, first_name NULLS LAST, last_name NULLS LAST, user_id
         """,
@@ -410,6 +411,7 @@ def telegram_player_of_month_keyboard(users, page: int):
 def format_club_member_info(user_row) -> str:
     user_id, platform, platform_user_id, first_name, last_name, mafia_nick, age, tg_username, vk_username, *extra = user_row
     birth_date = extra[0] if extra else None
+    birth_year_known = extra[1] if len(extra) > 1 else True
     resolved_platform = platform or detect_platform_by_user_id(user_id)
     resolved_platform_user_id = platform_user_id or get_platform_user_id(user_id)
     profile_link = build_profile_link(resolved_platform, resolved_platform_user_id, tg_username, vk_username)
@@ -419,7 +421,7 @@ def format_club_member_info(user_row) -> str:
         f"Фамилия: {last_name or 'не указана'}\n"
         f"Ник: {mafia_nick or 'не указан'}\n"
         f"Возраст: {age if age is not None else 'не указан'}\n"
-        f"Дата рождения: {display_birth_date(birth_date)}\n"
+        f"Дата рождения: {display_birth_date(birth_date, birth_year_known)}\n"
         f"Профиль: {profile_link}"
     )
 
@@ -438,15 +440,16 @@ def upsert_user(
     telegram_username: str = None,
     vk_username: str = None,
     birth_date=None,
+    birth_year_known=None,
 ):
     internal_user_id = make_internal_user_id(platform, platform_user_id)
     execute_query(
         """
         INSERT INTO users (
             user_id, platform, platform_user_id, first_name, last_name,
-            mafia_nick, age, telegram_username, vk_username, birth_date
+            mafia_nick, age, telegram_username, vk_username, birth_date, birth_year_known
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT(user_id) DO UPDATE SET
             platform = EXCLUDED.platform,
             platform_user_id = EXCLUDED.platform_user_id,
@@ -456,7 +459,9 @@ def upsert_user(
             age = EXCLUDED.age,
             telegram_username = EXCLUDED.telegram_username,
             vk_username = EXCLUDED.vk_username,
-            birth_date = COALESCE(EXCLUDED.birth_date, users.birth_date)
+            birth_date = COALESCE(EXCLUDED.birth_date, users.birth_date),
+            birth_year_known = CASE WHEN EXCLUDED.birth_date IS NOT NULL
+                                    THEN EXCLUDED.birth_year_known ELSE users.birth_year_known END
         """,
         (
             internal_user_id,
@@ -469,6 +474,7 @@ def upsert_user(
             telegram_username,
             vk_username,
             birth_date,
+            True if birth_year_known is None else bool(birth_year_known),
         ),
     )
     return internal_user_id
@@ -1559,7 +1565,7 @@ def birth_date_consent_keyboard():
     return builder.as_markup(resize_keyboard=True, one_time_keyboard=True)
 
 
-async def save_telegram_profile(message: types.Message, state: FSMContext, birth_date=None):
+async def save_telegram_profile(message: types.Message, state: FSMContext, birth_date=None, birth_year_known=None):
     data = await state.get_data()
     age = data['age']
     upsert_user(
@@ -1570,7 +1576,8 @@ async def save_telegram_profile(message: types.Message, state: FSMContext, birth
         mafia_nick=data['mafia_nick'],
         age=age,
         telegram_username=message.from_user.username,
-        birth_date=birth_date.isoformat() if birth_date else None,
+        birth_date=birth_date,
+        birth_year_known=birth_year_known,
     )
     await notify_admin_about_new_user(
         platform=PLATFORM_TELEGRAM,
@@ -1607,7 +1614,7 @@ async def process_birth_date_consent(message: types.Message, state: FSMContext):
         return
     if text in {"✅разрешаю", "разрешаю", "да", "✅да"}:
         await state.set_state(Form.get_birth_date)
-        await message.answer("Введи дату рождения в формате ДД.ММ.ГГГГ или нажми «Пропустить».", reply_markup=birth_date_consent_keyboard())
+        await message.answer("Введи дату рождения как ДД.ММ.ГГГГ или ГГГГ.ММ.ДД, либо нажми «Пропустить».", reply_markup=birth_date_consent_keyboard())
         return
     await message.answer("Выбери «Разрешаю» или «Пропустить».", reply_markup=birth_date_consent_keyboard())
 
@@ -1619,13 +1626,22 @@ async def process_birth_date(message: types.Message, state: FSMContext):
         await save_telegram_profile(message, state)
         return
     try:
-        birth_date = datetime.datetime.strptime(text, "%d.%m.%Y").date()
-        if birth_date > datetime.date.today():
+        birth_date = parse_vk_birth_date(text)
+        if not birth_date:
+            raise ValueError
+        year_known = birthday_year_is_known(text)
+        parsed_birth_date = datetime.date.fromisoformat(birth_date) if year_known else None
+        if parsed_birth_date and parsed_birth_date > datetime.date.today():
             raise ValueError
     except ValueError:
-        await message.answer("Не удалось распознать дату. Введи ДД.ММ.ГГГГ или нажми «Пропустить».", reply_markup=birth_date_consent_keyboard())
+        await message.answer("Не удалось распознать дату. Введи ДД.ММ.ГГГГ, ГГГГ.ММ.ДД или нажми «Пропустить».", reply_markup=birth_date_consent_keyboard())
         return
-    await save_telegram_profile(message, state, birth_date=birth_date)
+    await save_telegram_profile(
+        message,
+        state,
+        birth_date=birth_date,
+        birth_year_known=year_known,
+    )
 
 
 @dp.message(Form.menu, F.text == "✏️Обновить профиль")
@@ -2284,7 +2300,7 @@ async def admin_club_member_info_handler(callback: types.CallbackQuery, state: F
     user = execute_query(
         """
         SELECT user_id, platform, platform_user_id, first_name, last_name, mafia_nick,
-               age, telegram_username, vk_username, birth_date
+               age, telegram_username, vk_username, birth_date, birth_year_known
         FROM users
         WHERE user_id = %s
         """,
@@ -4424,6 +4440,7 @@ def handle_vk_profile_step(internal_user_id: int, vk_user_id: int, text: str, co
         vk_username = vk_profile.get("screen_name")
         raw_birth_date = vk_profile.get("bdate") if permitted else None
         birth_date = parse_vk_birth_date(raw_birth_date)
+        birth_year_known = birthday_year_is_known(raw_birth_date) if permitted else None
         if permitted and not birth_date:
             logging.warning(
                 "VK API did not return a usable bdate for user %s (field_present=%s)",
@@ -4438,10 +4455,11 @@ def handle_vk_profile_step(internal_user_id: int, vk_user_id: int, text: str, co
                 first_name=first_name,
                 last_name=last_name,
                 vk_username=vk_username,
+                birth_year_known=birth_year_known,
             )
             send_vk_message(
                 vk_user_id,
-                "VK не передал дату рождения боту. Введи её вручную в формате ДД.ММ.ГГГГ или ДД.ММ, если хочешь сохранить её.",
+                "VK не передал дату рождения боту. Введи её вручную как ДД.ММ.ГГГГ, ГГГГ.ММ.ДД или ДД.ММ, если хочешь сохранить её.",
                 vk_back_keyboard(),
             )
             return True
@@ -4455,6 +4473,7 @@ def handle_vk_profile_step(internal_user_id: int, vk_user_id: int, text: str, co
             age=state.get("age"),
             vk_username=vk_username,
             birth_date=birth_date,
+            birth_year_known=birth_year_known,
         )
         clear_vk_state(internal_user_id)
         message_parts = []
@@ -4471,7 +4490,7 @@ def handle_vk_profile_step(internal_user_id: int, vk_user_id: int, text: str, co
     if current == "awaiting_birth_date_manual":
         manual_birth_date = parse_vk_birth_date(text.strip())
         if not manual_birth_date:
-            send_vk_message(vk_user_id, "Введи дату как ДД.ММ.ГГГГ или ДД.ММ.", vk_back_keyboard())
+            send_vk_message(vk_user_id, "Введи дату как ДД.ММ.ГГГГ, ГГГГ.ММ.ДД или ДД.ММ.", vk_back_keyboard())
             return True
         upsert_user(
             platform=PLATFORM_VK,
@@ -4482,6 +4501,7 @@ def handle_vk_profile_step(internal_user_id: int, vk_user_id: int, text: str, co
             age=state.get("age"),
             vk_username=state.get("vk_username"),
             birth_date=manual_birth_date,
+            birth_year_known=birthday_year_is_known(text.strip()),
         )
         clear_vk_state(internal_user_id)
         message_parts = []
@@ -4720,7 +4740,7 @@ async def handle_vk_admin_flow(internal_user_id: int, vk_user_id: int, text: str
                 user = execute_query(
                     """
                     SELECT user_id, platform, platform_user_id, first_name, last_name, mafia_nick,
-                           age, telegram_username, vk_username, birth_date
+                           age, telegram_username, vk_username, birth_date, birth_year_known
                     FROM users
                     WHERE user_id = %s
                     """,
