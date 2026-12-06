@@ -46,6 +46,14 @@ def init_db():
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS platform_user_id BIGINT")
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS vk_username TEXT")
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS birth_date DATE")
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS intro_prompts (
+            platform TEXT NOT NULL,
+            platform_user_id BIGINT NOT NULL,
+            last_sent_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+            PRIMARY KEY (platform, platform_user_id)
+        )
+    """)
     # Existing profiles receive the migration timestamp once; new profiles use the default.
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP")
     cursor.execute("""
