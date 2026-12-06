@@ -22,7 +22,12 @@ from reminder_formatting import format_reminder_game_date, game_week_phrase
 from player_of_month import PLAYER_TITLES, clamp_page, decorate_player_of_month
 from game_hosting import add_host_label, order_with_host_first, participant_number
 from club_members import format_club_member_label
-from birthday_formatting import display_birth_date, parse_vk_birth_date
+from birthday_formatting import (
+    birthday_day_month,
+    birthday_reminder_due,
+    display_birth_date,
+    parse_vk_birth_date,
+)
 
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
@@ -66,6 +71,8 @@ VK_REMINDER_USERS_PAGE_SIZE = 8
 CLUB_MEMBERS_PAGE_SIZE = 10
 PLAYER_OF_MONTH_PAGE_SIZE = 10
 VK_LONGPOLL_RECONNECT_DELAY_SECONDS = 5
+BIRTHDAY_NOTIFICATION_RECIPIENTS = (703800719, 441286301, 1027500373, 2127578673)
+BIRTHDAY_NOTIFICATION_HOUR = 10
 ADMIN_PARTICIPANTS_FORMAT_NAME = "name_only"
 ADMIN_PARTICIPANTS_FORMAT_NAME_NICK = "name_nick"
 ADMIN_PARTICIPANTS_FORMAT_FULL = "name_nick_link"
@@ -152,6 +159,115 @@ async def monthly_player_cleanup():
             logging.info("Ежемесячная очистка игроков: удалено %s", len(deleted))
         except Exception:
             logging.exception("Не удалось выполнить ежемесячную очистку игроков")
+
+
+def seconds_until_birthday_notification(now=None):
+    now = now or datetime.datetime.now(ZoneInfo("Europe/Moscow"))
+    target = now.replace(
+        hour=BIRTHDAY_NOTIFICATION_HOUR,
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+    if now >= target:
+        target += datetime.timedelta(days=1)
+    return max(0, (target - now).total_seconds())
+
+
+async def send_due_birthday_notifications(today=None):
+    today = today or datetime.datetime.now(ZoneInfo("Europe/Moscow")).date()
+    birthday_users = execute_query(
+        """
+        SELECT user_id, platform, platform_user_id, first_name, last_name,
+               mafia_nick, telegram_username, vk_username, birth_date
+        FROM users
+        WHERE birth_date IS NOT NULL
+        """,
+        fetch=True,
+    ) or []
+
+    for user in birthday_users:
+        user_id, platform, platform_user_id, first_name, last_name, mafia_nick, tg_username, vk_username, birth_date = user
+        if platform == PLATFORM_MANUAL:
+            continue
+        birthday_today = birthday_reminder_due(birth_date, today, 0)
+        birthday_in_three_days = birthday_reminder_due(birth_date, today, 3)
+        if not birthday_today and not birthday_in_three_days:
+            continue
+
+        occurrence = birthday_today or birthday_in_three_days
+        notification_type = "birthday" if birthday_today else "three_days"
+        birthday_display = birthday_day_month(birth_date)
+        player_nick = (mafia_nick or first_name or last_name or f"ID {user_id}").strip()
+        profile_link = build_profile_link(platform, platform_user_id or get_platform_user_id(user_id), tg_username, vk_username)
+        notification_text = (
+            f"Привет! Напоминаю, что {birthday_display} у {player_nick} день рождения! "
+            f"Не забудьте поздравить!\n\nПрофиль: {profile_link}"
+        )
+
+        for recipient_user_id in BIRTHDAY_NOTIFICATION_RECIPIENTS:
+            claim = execute_query(
+                """
+                INSERT INTO birthday_notification_deliveries
+                    (birthday_user_id, recipient_user_id, birthday_occurrence, notification_type)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (birthday_user_id, recipient_user_id, birthday_occurrence, notification_type)
+                DO UPDATE SET claimed_at = clock_timestamp()
+                WHERE birthday_notification_deliveries.sent_at IS NULL
+                  AND birthday_notification_deliveries.claimed_at < clock_timestamp() - INTERVAL '10 minutes'
+                RETURNING 1
+                """,
+                (user_id, recipient_user_id, occurrence, notification_type),
+                fetchone=True,
+            )
+            if not claim:
+                continue
+
+            delivered = False
+            for attempt in range(3):
+                try:
+                    await send_text_to_user(recipient_user_id, notification_text)
+                    delivered = True
+                    break
+                except Exception:
+                    logging.exception(
+                        "Не удалось отправить напоминание о ДР участника %s администратору %s",
+                        user_id,
+                        recipient_user_id,
+                    )
+                    if attempt < 2:
+                        await asyncio.sleep(5)
+
+            if delivered:
+                execute_query(
+                    """
+                    UPDATE birthday_notification_deliveries
+                    SET sent_at = clock_timestamp()
+                    WHERE birthday_user_id = %s AND recipient_user_id = %s
+                      AND birthday_occurrence = %s AND notification_type = %s
+                    """,
+                    (user_id, recipient_user_id, occurrence, notification_type),
+                )
+            else:
+                execute_query(
+                    """
+                    DELETE FROM birthday_notification_deliveries
+                    WHERE birthday_user_id = %s AND recipient_user_id = %s
+                      AND birthday_occurrence = %s AND notification_type = %s
+                    """,
+                    (user_id, recipient_user_id, occurrence, notification_type),
+                )
+
+
+async def birthday_notification_scheduler():
+    while True:
+        now = datetime.datetime.now(ZoneInfo("Europe/Moscow"))
+        if now.hour >= BIRTHDAY_NOTIFICATION_HOUR:
+            try:
+                await send_due_birthday_notifications(now.date())
+            except Exception:
+                logging.exception("Не удалось проверить дни рождения")
+        await asyncio.sleep(seconds_until_birthday_notification(now))
 
 
 def make_internal_user_id(platform: str, platform_user_id: int) -> int:
@@ -5405,6 +5521,7 @@ def vk_polling_loop(loop: asyncio.AbstractEventLoop):
 async def main():
     vk_thread = None
     cleanup_task = asyncio.create_task(monthly_player_cleanup())
+    birthday_task = asyncio.create_task(birthday_notification_scheduler())
     try:
         if DISABLE_TELEGRAM_POLLING:
             logging.warning(
@@ -5427,8 +5544,13 @@ async def main():
             await dp.start_polling(bot, skip_updates=False)
     finally:
         cleanup_task.cancel()
+        birthday_task.cancel()
         try:
             await cleanup_task
+        except asyncio.CancelledError:
+            pass
+        try:
+            await birthday_task
         except asyncio.CancelledError:
             pass
         await bot.session.close()

@@ -55,6 +55,17 @@ def init_db():
             PRIMARY KEY (platform, platform_user_id)
         )
     """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS birthday_notification_deliveries (
+            birthday_user_id BIGINT NOT NULL,
+            recipient_user_id BIGINT NOT NULL,
+            birthday_occurrence DATE NOT NULL,
+            notification_type TEXT NOT NULL CHECK (notification_type IN ('three_days', 'birthday')),
+            claimed_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+            sent_at TIMESTAMPTZ,
+            PRIMARY KEY (birthday_user_id, recipient_user_id, birthday_occurrence, notification_type)
+        )
+    """)
     # Existing profiles receive the migration timestamp once; new profiles use the default.
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP")
     cursor.execute("""
