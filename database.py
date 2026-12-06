@@ -35,6 +35,7 @@ def init_db():
         last_name TEXT,
         mafia_nick TEXT,
         age INTEGER,
+        birth_date DATE,
         telegram_username TEXT,
         vk_username TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -44,6 +45,7 @@ def init_db():
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS platform TEXT DEFAULT 'telegram'")
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS platform_user_id BIGINT")
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS vk_username TEXT")
+    cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS birth_date DATE")
     # Existing profiles receive the migration timestamp once; new profiles use the default.
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP")
     cursor.execute("""
