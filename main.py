@@ -1310,6 +1310,29 @@ async def wake_up_all_users():
     logging.info(f"Wake-up завершен: уведомлено {sent}/{len(users)} пользователей")
 
 # ===================== /start и профиль =====================
+def claim_intro_prompt(platform: str, platform_user_id: int) -> bool:
+    claimed = execute_query(
+        """
+        INSERT INTO intro_prompts (platform, platform_user_id, last_sent_at)
+        VALUES (%s, %s, clock_timestamp())
+        ON CONFLICT (platform, platform_user_id) DO UPDATE
+        SET last_sent_at = clock_timestamp()
+        WHERE intro_prompts.last_sent_at < clock_timestamp() - INTERVAL '30 seconds'
+        RETURNING 1
+        """,
+        (platform, int(platform_user_id)),
+        fetchone=True,
+    )
+    return bool(claimed)
+
+
+def release_intro_prompt(platform: str, platform_user_id: int):
+    execute_query(
+        "DELETE FROM intro_prompts WHERE platform = %s AND platform_user_id = %s",
+        (platform, int(platform_user_id)),
+    )
+
+
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
     internal_user_id = telegram_internal_user_id(message.from_user)
@@ -1323,6 +1346,11 @@ async def cmd_start(message: types.Message, state: FSMContext):
             reply_markup=confirm_profile_update_keyboard()
         )
         await state.set_state(Form.confirm_profile_update)
+        return
+
+    if await state.get_state() == Form.start.state:
+        return
+    if not claim_intro_prompt(PLATFORM_TELEGRAM, message.from_user.id):
         return
 
     await message.answer(
@@ -1362,6 +1390,7 @@ async def process_start(message: types.Message, state: FSMContext):
         )
         await state.set_state(Form.get_nick)
     elif normalized_text in {"нет", "❌нет"}:
+        release_intro_prompt(PLATFORM_TELEGRAM, message.from_user.id)
         await message.answer("Хорошо, запускай бота снова, когда будешь готов.")
     else:
         await message.answer("Пожалуйста, выбери «Да» или «Нет» кнопкой ниже.", reply_markup=intro_yes_no_keyboard())
@@ -4187,6 +4216,7 @@ def handle_vk_profile_step(internal_user_id: int, vk_user_id: int, text: str, co
             return True
         if normalized_text in {"нет", "❌нет"}:
             clear_vk_state(internal_user_id)
+            release_intro_prompt(PLATFORM_VK, vk_user_id)
             send_vk_message(vk_user_id, "Хорошо, напиши «Начать», когда будешь готов.", vk_start_keyboard())
             return True
         send_vk_message(vk_user_id, "Пожалуйста, выбери «Да» или «Нет» кнопкой ниже.", vk_yes_no_keyboard())
@@ -4930,6 +4960,8 @@ async def handle_vk_message(vk_user_id: int, text: str, payload_raw=None):
                 vk_confirm_profile_update_keyboard()
             )
         else:
+            if not claim_intro_prompt(PLATFORM_VK, vk_user_id):
+                return
             set_vk_state(internal_user_id, "awaiting_intro_confirm")
             send_vk_message(
                 vk_user_id,
