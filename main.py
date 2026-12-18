@@ -22,6 +22,13 @@ from reminder_formatting import format_reminder_game_date, game_week_phrase
 from player_of_month import PLAYER_TITLES, clamp_page, decorate_player_of_month
 from game_hosting import add_host_label, order_with_host_first, participant_number
 from club_members import format_club_member_label
+from birthday_formatting import (
+    birthday_day_month,
+    birthday_reminder_due,
+    birthday_year_is_known,
+    display_birth_date,
+    parse_vk_birth_date,
+)
 
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
@@ -65,6 +72,8 @@ VK_REMINDER_USERS_PAGE_SIZE = 8
 CLUB_MEMBERS_PAGE_SIZE = 10
 PLAYER_OF_MONTH_PAGE_SIZE = 10
 VK_LONGPOLL_RECONNECT_DELAY_SECONDS = 5
+BIRTHDAY_NOTIFICATION_RECIPIENTS = (703800719, 441286301, 1027500373, 2127578673)
+BIRTHDAY_NOTIFICATION_HOUR = 10
 ADMIN_PARTICIPANTS_FORMAT_NAME = "name_only"
 ADMIN_PARTICIPANTS_FORMAT_NAME_NICK = "name_nick"
 ADMIN_PARTICIPANTS_FORMAT_FULL = "name_nick_link"
@@ -153,6 +162,115 @@ async def monthly_player_cleanup():
             logging.exception("Не удалось выполнить ежемесячную очистку игроков")
 
 
+def seconds_until_birthday_notification(now=None):
+    now = now or datetime.datetime.now(ZoneInfo("Europe/Moscow"))
+    target = now.replace(
+        hour=BIRTHDAY_NOTIFICATION_HOUR,
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+    if now >= target:
+        target += datetime.timedelta(days=1)
+    return max(0, (target - now).total_seconds())
+
+
+async def send_due_birthday_notifications(today=None):
+    today = today or datetime.datetime.now(ZoneInfo("Europe/Moscow")).date()
+    birthday_users = execute_query(
+        """
+        SELECT user_id, platform, platform_user_id, first_name, last_name,
+               mafia_nick, telegram_username, vk_username, birth_date
+        FROM users
+        WHERE birth_date IS NOT NULL
+        """,
+        fetch=True,
+    ) or []
+
+    for user in birthday_users:
+        user_id, platform, platform_user_id, first_name, last_name, mafia_nick, tg_username, vk_username, birth_date = user
+        if platform == PLATFORM_MANUAL:
+            continue
+        birthday_today = birthday_reminder_due(birth_date, today, 0)
+        birthday_in_three_days = birthday_reminder_due(birth_date, today, 3)
+        if not birthday_today and not birthday_in_three_days:
+            continue
+
+        occurrence = birthday_today or birthday_in_three_days
+        notification_type = "birthday" if birthday_today else "three_days"
+        birthday_display = birthday_day_month(birth_date)
+        player_nick = (mafia_nick or first_name or last_name or f"ID {user_id}").strip()
+        profile_link = build_profile_link(platform, platform_user_id or get_platform_user_id(user_id), tg_username, vk_username)
+        notification_text = (
+            f"Привет! Напоминаю, что {birthday_display} у {player_nick} день рождения! "
+            f"Не забудьте поздравить!\n\nПрофиль: {profile_link}"
+        )
+
+        for recipient_user_id in BIRTHDAY_NOTIFICATION_RECIPIENTS:
+            claim = execute_query(
+                """
+                INSERT INTO birthday_notification_deliveries
+                    (birthday_user_id, recipient_user_id, birthday_occurrence, notification_type)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (birthday_user_id, recipient_user_id, birthday_occurrence, notification_type)
+                DO UPDATE SET claimed_at = clock_timestamp()
+                WHERE birthday_notification_deliveries.sent_at IS NULL
+                  AND birthday_notification_deliveries.claimed_at < clock_timestamp() - INTERVAL '10 minutes'
+                RETURNING 1
+                """,
+                (user_id, recipient_user_id, occurrence, notification_type),
+                fetchone=True,
+            )
+            if not claim:
+                continue
+
+            delivered = False
+            for attempt in range(3):
+                try:
+                    await send_text_to_user(recipient_user_id, notification_text)
+                    delivered = True
+                    break
+                except Exception:
+                    logging.exception(
+                        "Не удалось отправить напоминание о ДР участника %s администратору %s",
+                        user_id,
+                        recipient_user_id,
+                    )
+                    if attempt < 2:
+                        await asyncio.sleep(5)
+
+            if delivered:
+                execute_query(
+                    """
+                    UPDATE birthday_notification_deliveries
+                    SET sent_at = clock_timestamp()
+                    WHERE birthday_user_id = %s AND recipient_user_id = %s
+                      AND birthday_occurrence = %s AND notification_type = %s
+                    """,
+                    (user_id, recipient_user_id, occurrence, notification_type),
+                )
+            else:
+                execute_query(
+                    """
+                    DELETE FROM birthday_notification_deliveries
+                    WHERE birthday_user_id = %s AND recipient_user_id = %s
+                      AND birthday_occurrence = %s AND notification_type = %s
+                    """,
+                    (user_id, recipient_user_id, occurrence, notification_type),
+                )
+
+
+async def birthday_notification_scheduler():
+    while True:
+        now = datetime.datetime.now(ZoneInfo("Europe/Moscow"))
+        if now.hour >= BIRTHDAY_NOTIFICATION_HOUR:
+            try:
+                await send_due_birthday_notifications(now.date())
+            except Exception:
+                logging.exception("Не удалось проверить дни рождения")
+        await asyncio.sleep(seconds_until_birthday_notification(now))
+
+
 def make_internal_user_id(platform: str, platform_user_id: int) -> int:
     numeric_user_id = int(platform_user_id)
     if platform == PLATFORM_VK:
@@ -215,7 +333,7 @@ def fetch_club_members():
     return execute_query(
         """
         SELECT user_id, platform, platform_user_id, first_name, last_name, mafia_nick,
-               age, telegram_username, vk_username
+               age, telegram_username, vk_username, birth_date, birth_year_known
         FROM users
         ORDER BY mafia_nick NULLS LAST, first_name NULLS LAST, last_name NULLS LAST, user_id
         """,
@@ -291,7 +409,9 @@ def telegram_player_of_month_keyboard(users, page: int):
 
 
 def format_club_member_info(user_row) -> str:
-    user_id, platform, platform_user_id, first_name, last_name, mafia_nick, age, tg_username, vk_username = user_row
+    user_id, platform, platform_user_id, first_name, last_name, mafia_nick, age, tg_username, vk_username, *extra = user_row
+    birth_date = extra[0] if extra else None
+    birth_year_known = extra[1] if len(extra) > 1 else True
     resolved_platform = platform or detect_platform_by_user_id(user_id)
     resolved_platform_user_id = platform_user_id or get_platform_user_id(user_id)
     profile_link = build_profile_link(resolved_platform, resolved_platform_user_id, tg_username, vk_username)
@@ -301,6 +421,7 @@ def format_club_member_info(user_row) -> str:
         f"Фамилия: {last_name or 'не указана'}\n"
         f"Ник: {mafia_nick or 'не указан'}\n"
         f"Возраст: {age if age is not None else 'не указан'}\n"
+        f"Дата рождения: {display_birth_date(birth_date, birth_year_known)}\n"
         f"Профиль: {profile_link}"
     )
 
@@ -318,15 +439,17 @@ def upsert_user(
     age: int,
     telegram_username: str = None,
     vk_username: str = None,
+    birth_date=None,
+    birth_year_known=None,
 ):
     internal_user_id = make_internal_user_id(platform, platform_user_id)
     execute_query(
         """
         INSERT INTO users (
             user_id, platform, platform_user_id, first_name, last_name,
-            mafia_nick, age, telegram_username, vk_username
+            mafia_nick, age, telegram_username, vk_username, birth_date, birth_year_known
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT(user_id) DO UPDATE SET
             platform = EXCLUDED.platform,
             platform_user_id = EXCLUDED.platform_user_id,
@@ -335,7 +458,10 @@ def upsert_user(
             mafia_nick = EXCLUDED.mafia_nick,
             age = EXCLUDED.age,
             telegram_username = EXCLUDED.telegram_username,
-            vk_username = EXCLUDED.vk_username
+            vk_username = EXCLUDED.vk_username,
+            birth_date = COALESCE(EXCLUDED.birth_date, users.birth_date),
+            birth_year_known = CASE WHEN EXCLUDED.birth_date IS NOT NULL
+                                    THEN EXCLUDED.birth_year_known ELSE users.birth_year_known END
         """,
         (
             internal_user_id,
@@ -347,6 +473,8 @@ def upsert_user(
             age,
             telegram_username,
             vk_username,
+            birth_date,
+            True if birth_year_known is None else bool(birth_year_known),
         ),
     )
     return internal_user_id
@@ -632,6 +760,8 @@ class Form(StatesGroup):
     get_lastname = State()
     get_nick = State()
     get_age = State()
+    get_birth_date_consent = State()
+    get_birth_date = State()
     edit_profile_nick = State()
     edit_profile_name = State()
     edit_profile_lastname = State()
@@ -643,6 +773,9 @@ class Form(StatesGroup):
     admin_menu = State()
     add_game_date = State()
     add_game_type = State()
+    add_custom_game_name = State()
+    add_custom_gathering_time = State()
+    add_custom_start_time = State()
     admin_edit_game = State()
     admin_edit_game_type = State()
     admin_edit_gathering_time = State()
@@ -1006,6 +1139,7 @@ async def reminder_action_callback(callback: types.CallbackQuery):
         await callback.answer("Игра не найдена или уже недоступна.", show_alert=True)
         return
     game_name, game_date = game
+    registration_success = False
     user = execute_query(
         "SELECT first_name, last_name, mafia_nick FROM users WHERE user_id=%s",
         (user_id,), fetchone=True,
@@ -1029,6 +1163,7 @@ async def reminder_action_callback(callback: types.CallbackQuery):
             (user_id, game_id),
         )
         await unmark_late(user_id, game_id)
+        registration_success = True
         if user:
             await notify_admin(f"Новая запись: {user[0]} {user[1]} ({user[2]}) на {display_game_date(game_date)} {game_name}")
         answer = "Запись подтверждена! 😊"
@@ -1036,7 +1171,7 @@ async def reminder_action_callback(callback: types.CallbackQuery):
         newly_marked = await mark_thinking(user_id, game_id)
         if newly_marked and user:
             await notify_admin(f"🤔Игрок думает: {user[0]} {user[1]} ({user[2]}) на {display_game_date(game_date)} {game_name}")
-        answer = "Отметили «думаю». Запись отменена, место освобождено."
+        answer = "Запомнили☺️. Будем ждать твое решение."
     elif action == "late":
         registered = execute_query(
             "SELECT 1 FROM registrations WHERE user_id=%s AND game_id=%s AND status='registered'",
@@ -1065,10 +1200,21 @@ async def reminder_action_callback(callback: types.CallbackQuery):
         await callback.answer("Неизвестное действие.", show_alert=True)
         return
 
-    await callback.message.edit_reply_markup(
-        reply_markup=reminder_action_rows(callback.message.reply_markup, game_id)
+    next_actions = (
+        [("late", "⏰Опоздаю"), ("cancel", "❌Отменить запись"), ("think", "🤔Думаю")]
+        if registration_success else None
     )
-    await callback.answer(answer, show_alert=True)
+    await callback.message.edit_reply_markup(
+        reply_markup=reminder_action_rows(callback.message.reply_markup, game_id, next_actions)
+    )
+    if registration_success:
+        await callback.message.answer(
+            build_registration_success_text(game_date, game_name),
+            reply_markup=late_button_keyboard(game_id),
+        )
+        await callback.answer("Запись подтверждена! 😊")
+    else:
+        await callback.answer(answer, show_alert=True)
 
 def registered_reminder_text(game_name: str, game_date: str) -> str:
     return (f"Привет! Напоминаем, что ты записался на игру {format_reminder_game_date(game_date)} {game_name}.\n"
@@ -1180,7 +1326,7 @@ def get_game_rules(game_name: str, game_date: str = None):
         )
         if custom_times and custom_times[0] and custom_times[1]:
             return (
-                f"{custom_times[0]} – сбор и объяснение правил\n"
+                f"{custom_times[0]} – сбор игроков\n"
                 f"{custom_times[1]} – начало игр\n\n"
             )
     is_weekday = is_weekday_game(game_date)
@@ -1260,6 +1406,29 @@ async def wake_up_all_users():
     logging.info(f"Wake-up завершен: уведомлено {sent}/{len(users)} пользователей")
 
 # ===================== /start и профиль =====================
+def claim_intro_prompt(platform: str, platform_user_id: int) -> bool:
+    claimed = execute_query(
+        """
+        INSERT INTO intro_prompts (platform, platform_user_id, last_sent_at)
+        VALUES (%s, %s, clock_timestamp())
+        ON CONFLICT (platform, platform_user_id) DO UPDATE
+        SET last_sent_at = clock_timestamp()
+        WHERE intro_prompts.last_sent_at < clock_timestamp() - INTERVAL '30 seconds'
+        RETURNING 1
+        """,
+        (platform, int(platform_user_id)),
+        fetchone=True,
+    )
+    return bool(claimed)
+
+
+def release_intro_prompt(platform: str, platform_user_id: int):
+    execute_query(
+        "DELETE FROM intro_prompts WHERE platform = %s AND platform_user_id = %s",
+        (platform, int(platform_user_id)),
+    )
+
+
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
     internal_user_id = telegram_internal_user_id(message.from_user)
@@ -1273,6 +1442,11 @@ async def cmd_start(message: types.Message, state: FSMContext):
             reply_markup=confirm_profile_update_keyboard()
         )
         await state.set_state(Form.confirm_profile_update)
+        return
+
+    if await state.get_state() == Form.start.state:
+        return
+    if not claim_intro_prompt(PLATFORM_TELEGRAM, message.from_user.id):
         return
 
     await message.answer(
@@ -1312,6 +1486,7 @@ async def process_start(message: types.Message, state: FSMContext):
         )
         await state.set_state(Form.get_nick)
     elif normalized_text in {"нет", "❌нет"}:
+        release_intro_prompt(PLATFORM_TELEGRAM, message.from_user.id)
         await message.answer("Хорошо, запускай бота снова, когда будешь готов.")
     else:
         await message.answer("Пожалуйста, выбери «Да» или «Нет» кнопкой ниже.", reply_markup=intro_yes_no_keyboard())
@@ -1347,7 +1522,25 @@ async def process_age(message: types.Message, state: FSMContext):
         await message.answer("Пожалуйста, введи корректный возраст цифрами.")
         return
     await state.update_data(age=age)
+    await state.set_state(Form.get_birth_date_consent)
+    await message.answer(
+        "Разреши нам запомнить твою дату рождения, если хочешь, чтобы клуб тебя с ним поздравил!🎉\n"
+        "Выбери «Разрешаю» или «Пропустить».",
+        reply_markup=birth_date_consent_keyboard(),
+    )
+
+
+def birth_date_consent_keyboard():
+    builder = ReplyKeyboardBuilder()
+    builder.button(text="✅Разрешаю")
+    builder.button(text="Пропустить")
+    builder.adjust(2)
+    return builder.as_markup(resize_keyboard=True, one_time_keyboard=True)
+
+
+async def save_telegram_profile(message: types.Message, state: FSMContext, birth_date=None, birth_year_known=None):
     data = await state.get_data()
+    age = data['age']
     upsert_user(
         platform=PLATFORM_TELEGRAM,
         platform_user_id=message.from_user.id,
@@ -1356,6 +1549,8 @@ async def process_age(message: types.Message, state: FSMContext):
         mafia_nick=data['mafia_nick'],
         age=age,
         telegram_username=message.from_user.username,
+        birth_date=birth_date,
+        birth_year_known=birth_year_known,
     )
     await notify_admin_about_new_user(
         platform=PLATFORM_TELEGRAM,
@@ -1382,6 +1577,44 @@ async def process_age(message: types.Message, state: FSMContext):
         reply_markup=main_menu_keyboard(message.from_user.id)
     )
     await state.set_state(Form.menu)
+
+
+@dp.message(Form.get_birth_date_consent)
+async def process_birth_date_consent(message: types.Message, state: FSMContext):
+    text = (message.text or "").strip().lower()
+    if text in {"пропустить", "нет", "не разрешаю", "❌нет"}:
+        await save_telegram_profile(message, state)
+        return
+    if text in {"✅разрешаю", "разрешаю", "да", "✅да"}:
+        await state.set_state(Form.get_birth_date)
+        await message.answer("Введи дату рождения как ДД.ММ.ГГГГ или ГГГГ.ММ.ДД, либо нажми «Пропустить».", reply_markup=birth_date_consent_keyboard())
+        return
+    await message.answer("Выбери «Разрешаю» или «Пропустить».", reply_markup=birth_date_consent_keyboard())
+
+
+@dp.message(Form.get_birth_date)
+async def process_birth_date(message: types.Message, state: FSMContext):
+    text = (message.text or "").strip().lower()
+    if text in {"пропустить", "нет", "не разрешаю", "❌нет"}:
+        await save_telegram_profile(message, state)
+        return
+    try:
+        birth_date = parse_vk_birth_date(text)
+        if not birth_date:
+            raise ValueError
+        year_known = birthday_year_is_known(text)
+        parsed_birth_date = datetime.date.fromisoformat(birth_date) if year_known else None
+        if parsed_birth_date and parsed_birth_date > datetime.date.today():
+            raise ValueError
+    except ValueError:
+        await message.answer("Не удалось распознать дату. Введи ДД.ММ.ГГГГ, ГГГГ.ММ.ДД или нажми «Пропустить».", reply_markup=birth_date_consent_keyboard())
+        return
+    await save_telegram_profile(
+        message,
+        state,
+        birth_date=birth_date,
+        birth_year_known=year_known,
+    )
 
 
 @dp.message(Form.menu, F.text == "✏️Обновить профиль")
@@ -1693,6 +1926,15 @@ async def admin_audience_choice_callback(callback: types.CallbackQuery, state: F
 
 @dp.callback_query(F.data.startswith("game_type_"))
 async def game_type_choice_callback(callback: types.CallbackQuery, state: FSMContext):
+    if callback.data == "game_type_custom":
+        if await state.get_state() != Form.add_game_type.state:
+            await callback.answer("Ручной ввод доступен только при добавлении игры.", show_alert=True)
+            return
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer("Введите название игры:")
+        await state.set_state(Form.add_custom_game_name)
+        await callback.answer()
+        return
     index = int(callback.data.rsplit("_", 1)[-1])
     if index < 0 or index >= len(GAME_TYPES):
         await callback.answer("Неизвестный тип игры.", show_alert=True)
@@ -1707,10 +1949,12 @@ async def game_type_choice_callback(callback: types.CallbackQuery, state: FSMCon
     await callback.answer()
 
 
-def game_type_inline_keyboard():
+def game_type_inline_keyboard(include_custom=False):
     builder = InlineKeyboardBuilder()
     for index, game_type in enumerate(GAME_TYPES):
         builder.button(text=game_type, callback_data=f"game_type_{index}")
+    if include_custom:
+        builder.button(text="✍️Ввести вручную", callback_data="game_type_custom")
     builder.adjust(1)
     return builder.as_markup()
 
@@ -1736,7 +1980,7 @@ async def process_simple_calendar(callback_query: types.CallbackQuery, callback_
 
         await callback_query.message.answer(
             f"Выбрана дата: {formatted_date}\nТеперь выберите тип игры:",
-            reply_markup=game_type_inline_keyboard()
+            reply_markup=game_type_inline_keyboard(include_custom=True)
         )
         await state.set_state(Form.add_game_type)
 
@@ -1753,7 +1997,7 @@ async def process_add_game_date_text(message: types.Message, state: FSMContext):
 
     await message.answer(
         f"Дата принята: {formatted_date}\nТеперь выберите тип игры:",
-        reply_markup=game_type_inline_keyboard()
+        reply_markup=game_type_inline_keyboard(include_custom=True)
     )
     await state.set_state(Form.add_game_type)
 
@@ -1769,6 +2013,54 @@ async def process_add_game_type(message: types.Message, state: FSMContext):
 
     execute_query("INSERT INTO games (game_date, game_name) VALUES (%s, %s)", (date, name))
     await message.answer(f"Игра '{display_game_date(date)} {name}' успешно добавлена!", reply_markup=admin_menu_keyboard())
+    await state.set_state(Form.admin_menu)
+
+
+@dp.message(Form.add_custom_game_name)
+async def process_custom_game_name(message: types.Message, state: FSMContext):
+    name = (message.text or "").strip()
+    if not name:
+        await message.answer("Введите непустое название игры.")
+        return
+    await state.update_data(custom_game_name=name)
+    await message.answer("Введите время сбора игроков в формате ЧЧ:ММ:")
+    await state.set_state(Form.add_custom_gathering_time)
+
+
+@dp.message(Form.add_custom_gathering_time)
+async def process_custom_game_gathering_time(message: types.Message, state: FSMContext):
+    try:
+        gathering = normalize_game_time(message.text)
+    except ValueError:
+        await message.answer("Введите время в формате ЧЧ:ММ.")
+        return
+    if gathering is None:
+        await message.answer("Введите время в формате ЧЧ:ММ.")
+        return
+    await state.update_data(custom_gathering_time=gathering)
+    await message.answer("Введите время начала игры в формате ЧЧ:ММ:")
+    await state.set_state(Form.add_custom_start_time)
+
+
+@dp.message(Form.add_custom_start_time)
+async def process_custom_game_start_time(message: types.Message, state: FSMContext):
+    try:
+        start = normalize_game_time(message.text)
+    except ValueError:
+        await message.answer("Введите время в формате ЧЧ:ММ.")
+        return
+    if start is None:
+        await message.answer("Введите время в формате ЧЧ:ММ.")
+        return
+    data = await state.get_data()
+    execute_query(
+        "INSERT INTO games (game_date, game_name, gathering_time, start_time) VALUES (%s, %s, %s, %s)",
+        (data["game_date"], data["custom_game_name"], data["custom_gathering_time"], start),
+    )
+    await message.answer(
+        f"Игра '{display_game_date(data['game_date'])} {data['custom_game_name']}' успешно добавлена!",
+        reply_markup=admin_menu_keyboard(),
+    )
     await state.set_state(Form.admin_menu)
 
 
@@ -1981,7 +2273,7 @@ async def admin_club_member_info_handler(callback: types.CallbackQuery, state: F
     user = execute_query(
         """
         SELECT user_id, platform, platform_user_id, first_name, last_name, mafia_nick,
-               age, telegram_username, vk_username
+               age, telegram_username, vk_username, birth_date, birth_year_known
         FROM users
         WHERE user_id = %s
         """,
@@ -2803,7 +3095,7 @@ async def callback_think(callback: types.CallbackQuery):
     # Сохраняем игрока в БД как думающего
     newly_marked = await mark_thinking(user_id, game_id)
 
-    await callback.answer("Отмечено «думаю». Место не забронировано.")
+    await callback.answer("Запомнили☺️. Будем ждать твое решение.", show_alert=True)
     await callback.message.edit_reply_markup(reply_markup=None)
 
     # Notify admin
@@ -3736,6 +4028,8 @@ def vk_game_type_keyboard():
     for game_type in GAME_TYPES:
         keyboard.add_button(game_type, color=VkKeyboardColor.SECONDARY, payload={"game_type": game_type})
         keyboard.add_line()
+    keyboard.add_button("✍️Ввести вручную", color=VkKeyboardColor.SECONDARY, payload={"command": "game_type_custom"})
+    keyboard.add_line()
     keyboard.add_button("🔙 Назад", color=VkKeyboardColor.SECONDARY, payload={"command": "back"})
     return keyboard.get_keyboard()
 
@@ -3804,11 +4098,12 @@ def vk_confirm_profile_update_keyboard():
     return keyboard.get_keyboard()
 
 
-def fetch_vk_user_profile(vk_user_id: int):
+def fetch_vk_user_profile(vk_user_id: int, include_birthday: bool = False):
     if not vk_api_client:
         return {}
     try:
-        users = vk_api_client.users.get(user_ids=vk_user_id, fields="screen_name")
+        fields = "screen_name,bdate" if include_birthday else "screen_name"
+        users = vk_api_client.users.get(user_ids=vk_user_id, fields=fields)
         if users:
             return users[0]
     except Exception as e:
@@ -4027,6 +4322,7 @@ def handle_vk_profile_step(internal_user_id: int, vk_user_id: int, text: str, co
             return True
         if normalized_text in {"нет", "❌нет"}:
             clear_vk_state(internal_user_id)
+            release_intro_prompt(PLATFORM_VK, vk_user_id)
             send_vk_message(vk_user_id, "Хорошо, напиши «Начать», когда будешь готов.", vk_start_keyboard())
             return True
         send_vk_message(vk_user_id, "Пожалуйста, выбери «Да» или «Нет» кнопкой ниже.", vk_yes_no_keyboard())
@@ -4098,10 +4394,48 @@ def handle_vk_profile_step(internal_user_id: int, vk_user_id: int, text: str, co
             send_vk_message(vk_user_id, "Пожалуйста, введи возраст цифрами.")
             return True
 
-        vk_profile = fetch_vk_user_profile(vk_user_id)
+        set_vk_state(internal_user_id, "awaiting_birth_consent", mafia_nick=state.get("mafia_nick"), age=age)
+        send_vk_message(
+            vk_user_id,
+            "Разреши нам запомнить твою дату рождения, если хочешь, чтобы клуб тебя с ним поздравил!🎉",
+            vk_yes_no_keyboard(),
+        )
+        return True
+
+    if current == "awaiting_birth_consent":
+        if normalized_text not in {"да", "✅да", "нет", "❌нет"}:
+            send_vk_message(vk_user_id, "Пожалуйста, выбери «Да» или «Нет».", vk_yes_no_keyboard())
+            return True
+        permitted = normalized_text in {"да", "✅да"}
+        vk_profile = fetch_vk_user_profile(vk_user_id, include_birthday=permitted)
         first_name = vk_profile.get("first_name") or "Имя"
         last_name = vk_profile.get("last_name") or "Фамилия"
         vk_username = vk_profile.get("screen_name")
+        raw_birth_date = vk_profile.get("bdate") if permitted else None
+        birth_date = parse_vk_birth_date(raw_birth_date)
+        birth_year_known = birthday_year_is_known(raw_birth_date) if permitted else None
+        if permitted and not birth_date:
+            logging.warning(
+                "VK API did not return a usable bdate for user %s (field_present=%s)",
+                vk_user_id,
+                bool(raw_birth_date),
+            )
+            set_vk_state(
+                internal_user_id,
+                "awaiting_birth_date_manual",
+                mafia_nick=state.get("mafia_nick"),
+                age=state.get("age"),
+                first_name=first_name,
+                last_name=last_name,
+                vk_username=vk_username,
+                birth_year_known=birth_year_known,
+            )
+            send_vk_message(
+                vk_user_id,
+                "VK не передал дату рождения боту. Введи её вручную как ДД.ММ.ГГГГ, ГГГГ.ММ.ДД или ДД.ММ, если хочешь сохранить её.",
+                vk_back_keyboard(),
+            )
+            return True
 
         upsert_user(
             platform=PLATFORM_VK,
@@ -4109,12 +4443,14 @@ def handle_vk_profile_step(internal_user_id: int, vk_user_id: int, text: str, co
             first_name=first_name,
             last_name=last_name,
             mafia_nick=state.get("mafia_nick"),
-            age=age,
+            age=state.get("age"),
             vk_username=vk_username,
+            birth_date=birth_date,
+            birth_year_known=birth_year_known,
         )
         clear_vk_state(internal_user_id)
         message_parts = []
-        if age < 18:
+        if state.get("age") < 18:
             message_parts.append(get_age_restriction_notice())
         message_parts.append("Спасибо за знакомство! Теперь ты можешь записываться на игры и смотреть общие списки участников.")
         send_vk_message(
@@ -4122,6 +4458,30 @@ def handle_vk_profile_step(internal_user_id: int, vk_user_id: int, text: str, co
             "\n\n".join(message_parts),
             vk_main_menu_keyboard(internal_user_id),
         )
+        return True
+
+    if current == "awaiting_birth_date_manual":
+        manual_birth_date = parse_vk_birth_date(text.strip())
+        if not manual_birth_date:
+            send_vk_message(vk_user_id, "Введи дату как ДД.ММ.ГГГГ, ГГГГ.ММ.ДД или ДД.ММ.", vk_back_keyboard())
+            return True
+        upsert_user(
+            platform=PLATFORM_VK,
+            platform_user_id=vk_user_id,
+            first_name=state.get("first_name"),
+            last_name=state.get("last_name"),
+            mafia_nick=state.get("mafia_nick"),
+            age=state.get("age"),
+            vk_username=state.get("vk_username"),
+            birth_date=manual_birth_date,
+            birth_year_known=birthday_year_is_known(text.strip()),
+        )
+        clear_vk_state(internal_user_id)
+        message_parts = []
+        if state.get("age") < 18:
+            message_parts.append(get_age_restriction_notice())
+        message_parts.append("Спасибо за знакомство! Теперь ты можешь записываться на игры и смотреть общие списки участников.")
+        send_vk_message(vk_user_id, "\n\n".join(message_parts), vk_main_menu_keyboard(internal_user_id))
         return True
 
     return False
@@ -4236,6 +4596,9 @@ async def handle_vk_admin_flow(internal_user_id: int, vk_user_id: int, text: str
                 "Введи дату игры цифрами в формате ДД.ММ или ДД.ММ.ГГГГ.",
                 vk_back_keyboard()
             )
+        elif current in {"admin_add_custom_name", "admin_add_custom_gathering", "admin_add_custom_start"}:
+            set_vk_state(internal_user_id, "admin_add_type", game_date=state.get("game_date"))
+            send_vk_message(vk_user_id, "Выбери тип игры или введи его название вручную.", vk_game_type_keyboard())
         elif current == "admin_reminder_audience":
             games = fetch_admin_games()
             set_vk_state(internal_user_id, "admin_reminder_game", reminder_games=games, reminder_game_ids=[])
@@ -4278,6 +4641,10 @@ async def handle_vk_admin_flow(internal_user_id: int, vk_user_id: int, text: str
         return True
 
     if current == "admin_add_type":
+        if command == "game_type_custom":
+            set_vk_state(internal_user_id, "admin_add_custom_name")
+            send_vk_message(vk_user_id, "Введи название игры.", vk_back_keyboard())
+            return True
         game_types = {str(index): game_type for index, game_type in enumerate(GAME_TYPES, start=1)}
         game_types.update({game_type.lower(): game_type for game_type in GAME_TYPES})
         selected_type = payload.get("game_type") or game_types.get(text.strip().lower())
@@ -4288,6 +4655,41 @@ async def handle_vk_admin_flow(internal_user_id: int, vk_user_id: int, text: str
         execute_query("INSERT INTO games (game_date, game_name) VALUES (%s, %s)", (game_date, selected_type))
         clear_vk_state(internal_user_id)
         send_vk_message(vk_user_id, f"Игра '{display_game_date(game_date)} {selected_type}' успешно добавлена.", vk_admin_menu_keyboard())
+        return True
+
+    if current == "admin_add_custom_name":
+        name = normalized_text
+        if not name:
+            send_vk_message(vk_user_id, "Введи непустое название игры.", vk_back_keyboard())
+            return True
+        set_vk_state(internal_user_id, "admin_add_custom_gathering", game_name=name, game_date=state.get("game_date"))
+        send_vk_message(vk_user_id, "Введи время сбора игроков в формате ЧЧ:ММ.", vk_back_keyboard())
+        return True
+
+    if current == "admin_add_custom_gathering":
+        gathering = normalize_game_time(normalized_text)
+        if not gathering:
+            send_vk_message(vk_user_id, "Введи время в формате ЧЧ:ММ.", vk_back_keyboard())
+            return True
+        set_vk_state(internal_user_id, "admin_add_custom_start", game_name=state.get("game_name"), game_date=state.get("game_date"), gathering_time=gathering)
+        send_vk_message(vk_user_id, "Введи время начала игры в формате ЧЧ:ММ.", vk_back_keyboard())
+        return True
+
+    if current == "admin_add_custom_start":
+        start = normalize_game_time(normalized_text)
+        if not start:
+            send_vk_message(vk_user_id, "Введи время в формате ЧЧ:ММ.", vk_back_keyboard())
+            return True
+        execute_query(
+            "INSERT INTO games (game_date, game_name, gathering_time, start_time) VALUES (%s, %s, %s, %s)",
+            (state.get("game_date"), state.get("game_name"), state.get("gathering_time"), start),
+        )
+        clear_vk_state(internal_user_id)
+        send_vk_message(
+            vk_user_id,
+            f"Игра '{display_game_date(state.get('game_date'))} {state.get('game_name')}' успешно добавлена.",
+            vk_admin_menu_keyboard(),
+        )
         return True
 
 
@@ -4311,7 +4713,7 @@ async def handle_vk_admin_flow(internal_user_id: int, vk_user_id: int, text: str
                 user = execute_query(
                     """
                     SELECT user_id, platform, platform_user_id, first_name, last_name, mafia_nick,
-                           age, telegram_username, vk_username
+                           age, telegram_username, vk_username, birth_date, birth_year_known
                     FROM users
                     WHERE user_id = %s
                     """,
@@ -4707,6 +5109,8 @@ async def handle_vk_message(vk_user_id: int, text: str, payload_raw=None):
                 vk_confirm_profile_update_keyboard()
             )
         else:
+            if not claim_intro_prompt(PLATFORM_VK, vk_user_id):
+                return
             set_vk_state(internal_user_id, "awaiting_intro_confirm")
             send_vk_message(
                 vk_user_id,
@@ -4910,7 +5314,7 @@ async def handle_vk_message(vk_user_id: int, text: str, payload_raw=None):
             user_row = execute_query("SELECT first_name, last_name, mafia_nick FROM users WHERE user_id=%s", (internal_user_id,), fetchone=True)
             if newly_marked and game and user_row:
                 await notify_admin(f"🤔Игрок думает: {user_row[0]} {user_row[1]} ({user_row[2]}) на {game[1]} {game[0]}")
-            send_vk_message(vk_user_id, "Отмечено «думаю». Место не забронировано.", vk_main_menu_keyboard(internal_user_id))
+            send_vk_message(vk_user_id, "Запомнили☺️. Будем ждать твое решение.", vk_main_menu_keyboard(internal_user_id))
             return
 
         execute_query(
@@ -5110,6 +5514,7 @@ def vk_polling_loop(loop: asyncio.AbstractEventLoop):
 async def main():
     vk_thread = None
     cleanup_task = asyncio.create_task(monthly_player_cleanup())
+    birthday_task = asyncio.create_task(birthday_notification_scheduler())
     try:
         if DISABLE_TELEGRAM_POLLING:
             logging.warning(
@@ -5132,8 +5537,13 @@ async def main():
             await dp.start_polling(bot, skip_updates=False)
     finally:
         cleanup_task.cancel()
+        birthday_task.cancel()
         try:
             await cleanup_task
+        except asyncio.CancelledError:
+            pass
+        try:
+            await birthday_task
         except asyncio.CancelledError:
             pass
         await bot.session.close()
