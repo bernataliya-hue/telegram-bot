@@ -1350,7 +1350,7 @@ def get_game_rules(game_name: str, game_date: str = None):
 def get_game_cost(game_name):
     sport_rules = "💵Стоимость игр 600 руб. с человека💵\nПо абонементу - бесплатно.\n"
     city_rules = "💵Стоимость игр 600 руб. с человека💵\nПо абонементу - бесплатно.\n"
-    rating_rules = "💵Стоимость игр 800 руб. с человека💵\nПо абонементу - 200 руб.\n"
+    rating_rules = "💵Стоимость игр 600 руб. с человека💵\nПо абонементу - бесплатно.\n"
 
     if "Спортивная мафия" in game_name:
         return sport_rules
@@ -1362,7 +1362,7 @@ def get_game_cost(game_name):
 
 def get_announcement_cost_info(game_name: str) -> str:
     if "Рейтинговая игра" in game_name:
-        return "Стоимость игр 800 руб. с человека. По абонементу - 200 руб."
+        return "Стоимость игр 600 руб. с человека. По абонементу - бесплатно."
     return "Стоимость игр 600 руб. с человека. По абонементу - бесплатно."
 
 
