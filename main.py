@@ -1303,12 +1303,8 @@ async def is_game_full(game_id: int, game_name: str, user_id: int) -> bool:
     limit = get_game_limit(game_name) + late_registered_count
     return len(registered_ids) >= limit
 
-WEEKDAY_GAME_RULES = "19:00 – сбор и объяснение правил\n19:30 – начало игр\n\n"
-CITY_GAME_RULES = "19:30 – сбор игроков и объяснение правил\n19:45 – начало игр\n\n"
-WEEKDAY_SPORT_GAME_RULES = "19:30 – сбор игроков\n19:45 – начало игр\n\n"
-WEEKDAY_SPORT_BEGINNER_RULES = "19:00 – сбор игроков и объяснение правил\n19:30 – начало игр\n\n"
-WEEKEND_SPORT_GAME_RULES = "18:00 – сбор игроков\n18:15 – начало игр\n\n"
-WEEKEND_SPORT_BEGINNER_RULES = "17:30 – сбор игроков и объяснение правил\n18:00 – начало игр\n\n"
+WEEKDAY_GAME_RULES = "19:30 – сбор игроков\n19:45 – начало игр\n\n"
+WEEKEND_GAME_RULES = "18:00 – сбор игроков\n18:15 – начало игр\n\n"
 
 
 def is_weekday_game(game_date: str) -> bool:
@@ -1319,8 +1315,8 @@ def is_weekday_game(game_date: str) -> bool:
 
 
 def get_game_rules(game_name: str, game_date: str = None):
-    if "Городская мафия" in game_name:
-        return CITY_GAME_RULES
+    # Explicit times set for an individual game remain supported. Otherwise,
+    # the schedule is determined only by the date, never by the game name.
     if game_date:
         custom_times = execute_query(
             """SELECT gathering_time, start_time FROM games
@@ -1334,35 +1330,12 @@ def get_game_rules(game_name: str, game_date: str = None):
                 f"{custom_times[1]} – начало игр\n\n"
             )
     is_weekday = is_weekday_game(game_date)
-    if "Спортивная мафия для новичков" in game_name:
-        return WEEKDAY_SPORT_BEGINNER_RULES if is_weekday else WEEKEND_SPORT_BEGINNER_RULES
-    if "Спортивная мафия" in game_name:
-        return WEEKDAY_SPORT_GAME_RULES if is_weekday else WEEKEND_SPORT_GAME_RULES
-    if is_weekday:
-        return WEEKDAY_GAME_RULES
-
-    rating_rules = "19:00 – начало игр\n\n"
-
-    if "Рейтинговая игра" in game_name:
-        return rating_rules
-    return "\n"
+    return WEEKDAY_GAME_RULES if is_weekday else WEEKEND_GAME_RULES
 
 def get_game_cost(game_name):
-    sport_rules = "💵Стоимость игр 600 руб. с человека💵\nПо абонементу - бесплатно.\n"
-    city_rules = "💵Стоимость игр 600 руб. с человека💵\nПо абонементу - бесплатно.\n"
-    rating_rules = "💵Стоимость игр 600 руб. с человека💵\nПо абонементу - бесплатно.\n"
-
-    if "Спортивная мафия" in game_name:
-        return sport_rules
-    elif "Рейтинговая игра" in game_name:
-        return rating_rules
-    elif "Городская мафия" in game_name:
-        return city_rules
-    return "\n"
+    return "💵Стоимость игр 600 руб. с человека💵\nПо абонементу - бесплатно.\n"
 
 def get_announcement_cost_info(game_name: str) -> str:
-    if "Рейтинговая игра" in game_name:
-        return "Стоимость игр 600 руб. с человека. По абонементу - бесплатно."
     return "Стоимость игр 600 руб. с человека. По абонементу - бесплатно."
 
 
