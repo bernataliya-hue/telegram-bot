@@ -780,6 +780,7 @@ class Form(StatesGroup):
     admin_edit_game_type = State()
     admin_edit_gathering_time = State()
     admin_edit_start_time = State()
+    admin_edit_game_price = State()
     delete_game = State()
     view_participants = State()
     view_participants_format = State()
@@ -1055,7 +1056,7 @@ def reminder_game_text(game_name: str, game_date: str) -> str:
     if "Городская мафия" not in game_name:
         rules = rules.replace("сбор и объяснение правил", "сбор игроков")
         rules = rules.replace("сбор игроков и объяснение правил", "сбор игроков")
-    return f"{format_reminder_game_date(game_date)} {game_name}\n{rules}"
+    return f"{format_reminder_game_date(game_date)} {game_name}\n{rules}\n{get_game_cost(game_name, game_date).strip()}"
 
 
 def reminder_games_keyboard(games):
@@ -1218,12 +1219,12 @@ async def reminder_action_callback(callback: types.CallbackQuery):
 
 def registered_reminder_text(game_name: str, game_date: str) -> str:
     return (f"Привет! Напоминаем, что ты записался на игру {format_reminder_game_date(game_date)} {game_name}.\n"
-            "Будем тебя ждать!😊\nПредупреди, если опоздаешь.")
+            f"{get_game_cost(game_name, game_date)}\nБудем тебя ждать!😊\nПредупреди, если опоздаешь.")
 
 
 def thinking_reminder_text(game_name: str, game_date: str) -> str:
     return (f"Привет! Пора определяться придешь ли ты на игру {format_reminder_game_date(game_date)} {game_name}.\n"
-            "Будем тебя ждать!😊\nПредупреди, если опоздаешь.")
+            f"{get_game_cost(game_name, game_date)}\nБудем тебя ждать!😊\nПредупреди, если опоздаешь.")
 
 
 def parse_game_date(game_date: str):
@@ -1332,11 +1333,28 @@ def get_game_rules(game_name: str, game_date: str = None):
     is_weekday = is_weekday_game(game_date)
     return WEEKDAY_GAME_RULES if is_weekday else WEEKEND_GAME_RULES
 
-def get_game_cost(game_name):
-    return "💵Стоимость игр 600 руб. с человека💵\nПо абонементу - бесплатно.\n"
+def get_game_price(game_name: str, game_date: str = None, game_id: int = None) -> int:
+    if game_id is not None:
+        row = execute_query("SELECT game_price FROM games WHERE game_id=%s", (game_id,), fetchone=True)
+    elif game_date is not None:
+        row = execute_query("SELECT game_price FROM games WHERE game_name=%s AND game_date=%s AND is_deleted=FALSE LIMIT 1", (game_name, game_date), fetchone=True)
+    else:
+        row = None
+    return int(row[0]) if row and row[0] is not None else 600
 
-def get_announcement_cost_info(game_name: str) -> str:
-    return "Стоимость игр 600 руб. с человека. По абонементу - бесплатно."
+
+def format_game_cost(price: int, announcement: bool = False) -> str:
+    pass_price = price - 600
+    prefix = "Стоимость игр " if announcement else "💵Стоимость игр "
+    suffix = " с человека" if announcement else " с человека💵"
+    return f"{prefix}{price} руб.{suffix}" + (f"\nПо абонементу - {pass_price} руб." if pass_price > 0 else "\nПо абонементу - бесплатно.")
+
+
+def get_game_cost(game_name, game_date=None):
+    return format_game_cost(get_game_price(game_name, game_date)) + "\n"
+
+def get_announcement_cost_info(game_name: str, game_date: str = None) -> str:
+    return format_game_cost(get_game_price(game_name, game_date), announcement=True)
 
 
 def build_admin_announcement_text(games) -> str:
@@ -1348,11 +1366,8 @@ def build_registration_success_text(game_date: str, game_name: str) -> str:
     return (
         f"Ты успешно записался на игру {display_game_date(game_date)} {game_name}!\n\n"
         f"{get_game_rules(game_name, game_date)}"
-        f"{get_game_cost(game_name)}"
+        f"{get_game_cost(game_name, game_date)}"
         "Оплачиваете после игры\n\n"
-        "🎁 Если ты первый раз в Тайной Комнате - тебе скидка 200 руб.\n"
-        "🎁 Если вы пришли вдвоем - 1000 руб. за двоих (одним платежом)\n"
-        "❗️Скидки и акции не суммируются\n\n"
         "P.S. Если на улице мокро или лежит снег, возьмите, пожалуйста, с собой сменку или пользуйтесь тапочками ТК🙏\n\n"
         "❗️Игра не состоится, если придут меньше 10 человек❗️\n\n"
         "Предупреди, если опоздаешь"
@@ -2071,6 +2086,13 @@ def default_game_times(game_name: str, game_date: str):
     return gathering, start
 
 
+def keep_previous_keyboard():
+    builder = ReplyKeyboardBuilder()
+    builder.button(text="прежнее")
+    builder.adjust(1)
+    return builder.as_markup(resize_keyboard=True, one_time_keyboard=True)
+
+
 @dp.message(Form.admin_edit_game)
 async def admin_edit_game_handler(message: types.Message, state: FSMContext):
     if message.text == "🔙Назад":
@@ -2078,13 +2100,14 @@ async def admin_edit_game_handler(message: types.Message, state: FSMContext):
         await state.set_state(Form.admin_menu)
         return
     selected = find_game_by_label(message.text)
-    game = execute_query("SELECT game_id, game_name, game_date, gathering_time, start_time FROM games WHERE game_id = %s", (selected[0],), fetchone=True) if selected else None
+    game = execute_query("SELECT game_id, game_name, game_date, gathering_time, start_time, game_price FROM games WHERE game_id = %s", (selected[0],), fetchone=True) if selected else None
     if not game:
         await message.answer("Игра не найдена.")
         return
     gathering, start = default_game_times(game[1], game[2])
     await state.update_data(edit_game_id=game[0], old_game_name=game[1], game_date=game[2],
-                            old_gathering_time=game[3] or gathering, old_start_time=game[4] or start)
+                            old_gathering_time=game[3] or gathering, old_start_time=game[4] or start,
+                            old_game_price=game[5] or 600)
     await message.answer("Выберите вид игры:", reply_markup=game_type_inline_keyboard())
     await state.set_state(Form.admin_edit_game_type)
 
@@ -2096,29 +2119,29 @@ async def admin_edit_game_type_handler(message: types.Message, state: FSMContext
         return
     await state.update_data(new_game_name=message.text)
     data = await state.get_data()
-    await message.answer(f"Введите время сбора в формате ЧЧ:ММ (сейчас {data['old_gathering_time']}):")
+    await message.answer(f"Введите время сбора в формате ЧЧ:ММ (сейчас {data['old_gathering_time']}):", reply_markup=keep_previous_keyboard())
     await state.set_state(Form.admin_edit_gathering_time)
 
 
 @dp.message(Form.admin_edit_gathering_time)
 async def admin_edit_gathering_time_handler(message: types.Message, state: FSMContext):
-    value = normalize_game_time(message.text)
+    data = await state.get_data()
+    value = data["old_gathering_time"] if (message.text or "").strip().lower() == "прежнее" else normalize_game_time(message.text)
     if not value:
         await message.answer("Некорректное время. Введите его в формате ЧЧ:ММ, например 18:00.")
         return
     await state.update_data(new_gathering_time=value)
-    data = await state.get_data()
-    await message.answer(f"Введите время начала игры в формате ЧЧ:ММ (сейчас {data['old_start_time']}):")
+    await message.answer(f"Введите время начала игры в формате ЧЧ:ММ (сейчас {data['old_start_time']}):", reply_markup=keep_previous_keyboard())
     await state.set_state(Form.admin_edit_start_time)
 
 
 @dp.message(Form.admin_edit_start_time)
 async def admin_edit_start_time_handler(message: types.Message, state: FSMContext):
-    start_time = normalize_game_time(message.text)
+    data = await state.get_data()
+    start_time = data["old_start_time"] if (message.text or "").strip().lower() == "прежнее" else normalize_game_time(message.text)
     if not start_time:
         await message.answer("Некорректное время. Введите его в формате ЧЧ:ММ, например 18:30.")
         return
-    data = await state.get_data()
     changed = {
         field for field, old, new in (
             ("game_name", data["old_game_name"], data["new_game_name"]),
@@ -2161,6 +2184,32 @@ async def admin_edit_start_time_handler(message: types.Message, state: FSMContex
                 sent += 1
             except Exception as exc:
                 logging.error("Не удалось уведомить пользователя %s об изменении игры: %s", user_id, exc)
+    await message.answer(f"Введите новую стоимость игры в рублях (сейчас {data['old_game_price']}):", reply_markup=keep_previous_keyboard())
+    await state.set_state(Form.admin_edit_game_price)
+
+
+@dp.message(Form.admin_edit_game_price)
+async def admin_edit_game_price_handler(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    value = (message.text or "").strip()
+    price = data["old_game_price"] if value.lower() == "прежнее" else (int(value) if value.isdigit() else None)
+    if price is None or price < 0:
+        await message.answer("Введите стоимость целым числом рублей, например 800.")
+        return
+    execute_query("UPDATE games SET game_price=%s WHERE game_id=%s", (price, data["edit_game_id"]))
+    recipients = execute_query("SELECT user_id FROM registrations WHERE game_id=%s AND status='registered'", (data["edit_game_id"],), fetch=True)
+    notification = (
+        f"Стоимость игры {display_game_date(data['game_date'])} {data['new_game_name']} изменена.\n"
+        f"{get_game_cost(data['new_game_name'], data['game_date'])}Оплачиваете после игры"
+    )
+    sent = 0
+    if price != data["old_game_price"]:
+        for (user_id,) in recipients:
+            try:
+                await send_text_to_user(user_id, notification)
+                sent += 1
+            except Exception as exc:
+                logging.error("Не удалось уведомить пользователя %s об изменении стоимости: %s", user_id, exc)
     await message.answer(f"Игра изменена. Уведомлены игроки: {sent}.", reply_markup=admin_menu_keyboard())
     await state.set_state(Form.admin_menu)
 

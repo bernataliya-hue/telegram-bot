@@ -106,6 +106,7 @@ def init_db():
     """)
     cursor.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS gathering_time TEXT")
     cursor.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS start_time TEXT")
+    cursor.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS game_price INTEGER NOT NULL DEFAULT 600")
 
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS registrations (

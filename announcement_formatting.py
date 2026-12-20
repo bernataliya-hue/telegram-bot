@@ -10,7 +10,10 @@ def format_announcement(games, game_rules, cost_info) -> str:
             f"📅 {format_reminder_game_date(game_date)} {game_name}\n"
             f"{game_rules(game_name, game_date).strip()}"
         )
-        game_cost = cost_info(game_name)
+        try:
+            game_cost = cost_info(game_name, game_date)
+        except TypeError:
+            game_cost = cost_info(game_name)
         if game_cost not in cost_lines:
             cost_lines.append(game_cost)
 
@@ -21,9 +24,6 @@ def format_announcement(games, game_rules, cost_info) -> str:
         f"{game_week_phrase(games[0][2]) if games else 'На следующей неделе играем'} в мафию!\n\n"
         f"{games_text}\n\n"
         f"💵{costs_text} 💵\n\n"
-        "🎁 Если ты первый раз в Тайной Комнате - тебе скидка 200 руб.\n"
-        "🎁 Если вы пришли вдвоем - платите одним переводом 1 000 руб. \n"
-        "❗️Скидки и акции не суммируются❗️\n\n"
         "Запись через ботов: 🤖\n"
         "- в ТГ: https://t.me/mafiya_TK_bot\n"
         "- в ВК: https://vk.ru/club236985675\n\n"
