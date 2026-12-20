@@ -778,6 +778,7 @@ class Form(StatesGroup):
     add_custom_start_time = State()
     admin_edit_game = State()
     admin_edit_game_type = State()
+    admin_edit_custom_name = State()
     admin_edit_gathering_time = State()
     admin_edit_start_time = State()
     admin_edit_game_price = State()
@@ -1942,12 +1943,21 @@ async def admin_audience_choice_callback(callback: types.CallbackQuery, state: F
 @dp.callback_query(F.data.startswith("game_type_"))
 async def game_type_choice_callback(callback: types.CallbackQuery, state: FSMContext):
     if callback.data == "game_type_custom":
-        if await state.get_state() != Form.add_game_type.state:
-            await callback.answer("Ручной ввод доступен только при добавлении игры.", show_alert=True)
+        current = await state.get_state()
+        if current not in {Form.add_game_type.state, Form.admin_edit_game_type.state}:
+            await callback.answer("Ручной ввод сейчас недоступен.", show_alert=True)
             return
         await callback.message.edit_reply_markup(reply_markup=None)
-        await callback.message.answer("Введите название игры:")
-        await state.set_state(Form.add_custom_game_name)
+        if current == Form.admin_edit_game_type.state:
+            data = await state.get_data()
+            await callback.message.answer(
+                f"Введите новое название игры или нажмите «прежнее» (сейчас: {data['old_game_name']}):",
+                reply_markup=keep_previous_keyboard(),
+            )
+            await state.set_state(Form.admin_edit_custom_name)
+        else:
+            await callback.message.answer("Введите название игры:")
+            await state.set_state(Form.add_custom_game_name)
         await callback.answer()
         return
     index = int(callback.data.rsplit("_", 1)[-1])
@@ -2108,7 +2118,7 @@ async def admin_edit_game_handler(message: types.Message, state: FSMContext):
     await state.update_data(edit_game_id=game[0], old_game_name=game[1], game_date=game[2],
                             old_gathering_time=game[3] or gathering, old_start_time=game[4] or start,
                             old_game_price=game[5] or 600)
-    await message.answer("Выберите вид игры:", reply_markup=game_type_inline_keyboard())
+    await message.answer("Выберите вид игры:", reply_markup=game_type_inline_keyboard(include_custom=True))
     await state.set_state(Form.admin_edit_game_type)
 
 
@@ -2120,6 +2130,23 @@ async def admin_edit_game_type_handler(message: types.Message, state: FSMContext
     await state.update_data(new_game_name=message.text)
     data = await state.get_data()
     await message.answer(f"Введите время сбора в формате ЧЧ:ММ (сейчас {data['old_gathering_time']}):", reply_markup=keep_previous_keyboard())
+    await state.set_state(Form.admin_edit_gathering_time)
+
+
+@dp.message(Form.admin_edit_custom_name)
+async def admin_edit_custom_name_handler(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    value = (message.text or "").strip()
+    if value.lower() == "прежнее":
+        value = data["old_game_name"]
+    elif not value:
+        await message.answer("Введите непустое название игры или нажмите «прежнее».")
+        return
+    await state.update_data(new_game_name=value)
+    await message.answer(
+        f"Введите время сбора в формате ЧЧ:ММ (сейчас {data['old_gathering_time']}):",
+        reply_markup=keep_previous_keyboard(),
+    )
     await state.set_state(Form.admin_edit_gathering_time)
 
 
