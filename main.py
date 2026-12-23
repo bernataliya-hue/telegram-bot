@@ -1059,7 +1059,7 @@ def reminder_game_text(game_name: str, game_date: str) -> str:
     if "Городская мафия" not in game_name:
         rules = rules.replace("сбор и объяснение правил", "сбор игроков")
         rules = rules.replace("сбор игроков и объяснение правил", "сбор игроков")
-    return f"{format_reminder_game_date(game_date)} {game_name}\n{rules}\n{get_game_cost(game_name, game_date).strip()}"
+    return f"{format_reminder_game_date(game_date)} {game_name}\n{rules}\n\n{get_game_cost(game_name, game_date).strip()}"
 
 
 def reminder_games_keyboard(games):
@@ -1470,7 +1470,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
         )
         is_registered = bool(registration and registration[0] == "registered")
         await message.answer(
-            f"Записаться на игру {game[0]}?\n{reminder_game_text(game[0], game[1])}",
+            f"Записаться на игру?\n{reminder_game_text(game[0], game[1])}",
             reply_markup=reminder_actions_keyboard(game_id) if not is_registered else registered_reminder_keyboard(game_id),
         )
         await state.set_state(Form.menu)
@@ -5299,7 +5299,7 @@ async def handle_vk_message(vk_user_id: int, text: str, payload_raw=None):
         is_registered = bool(registration and registration[0] == "registered")
         send_vk_message(
             vk_user_id,
-            f"Записаться на игру {game[0]}?\n{reminder_game_text(game[0], game[1])}",
+            f"Записаться на игру?\n{reminder_game_text(game[0], game[1])}",
             vk_reminder_actions_keyboard(game_id, is_registered),
         )
         return
