@@ -1288,6 +1288,10 @@ def get_game_limit(game_name: str) -> int:
     return 15
 
 async def is_game_full(game_id: int, game_name: str, user_id: int) -> bool:
+    # Custom game names entered by an admin do not have a player limit.
+    if game_name not in GAME_TYPES:
+        return False
+
     existing = execute_query(
         "SELECT status FROM registrations WHERE user_id=%s AND game_id=%s",
         (user_id, game_id),
