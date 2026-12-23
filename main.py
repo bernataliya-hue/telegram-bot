@@ -789,6 +789,7 @@ class Form(StatesGroup):
     edit_schedule = State()
     confirm_profile_update = State()
     admin_reminder = State()
+    admin_share_game_link = State()
     admin_get_announcement = State()
     admin_reminder_audience = State()
     admin_reminder_custom_users = State()
@@ -833,6 +834,7 @@ def admin_menu_keyboard():
     builder.button(text="♻️Восстановить игру")
     builder.button(text="🚫Отмена игры")
     builder.button(text="🔔Напомнить об игре")
+    builder.button(text="🔗Получить ссылку на запись")
     builder.button(text="📣Получить анонс")
     builder.button(text="📢Рассылка")
     builder.button(text="👥Список участников")
@@ -1448,6 +1450,31 @@ def release_intro_prompt(platform: str, platform_user_id: int):
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
     internal_user_id = telegram_internal_user_id(message.from_user)
+    start_payload = (message.text or "").partition(" ")[2].strip()
+    if start_payload.startswith("game_"):
+        try:
+            game_id = int(start_payload.removeprefix("game_"))
+        except ValueError:
+            game_id = None
+        game = fetch_available_game(game_id) if game_id is not None else None
+        if not game:
+            await message.answer("Игра не найдена или уже недоступна для записи.")
+            return
+        user = get_user_record(internal_user_id)
+        if not user:
+            await message.answer("Сначала зарегистрируйся в боте, затем открой ссылку ещё раз.")
+            return
+        registration = execute_query(
+            "SELECT status FROM registrations WHERE user_id=%s AND game_id=%s",
+            (internal_user_id, game_id), fetchone=True,
+        )
+        is_registered = bool(registration and registration[0] == "registered")
+        await message.answer(
+            f"Записаться на игру {game[0]}?\n{reminder_game_text(game[0], game[1])}",
+            reply_markup=reminder_actions_keyboard(game_id) if not is_registered else registered_reminder_keyboard(game_id),
+        )
+        await state.set_state(Form.menu)
+        return
     user = execute_query("SELECT first_name, last_name, mafia_nick FROM users WHERE user_id = %s", (internal_user_id,), fetchone=True)
 
     if user:
@@ -1900,6 +1927,18 @@ async def admin_menu_handler(message: types.Message, state: FSMContext):
             reply_markup=telegram_reminder_games_keyboard(games, []),
         )
         await state.set_state(Form.admin_reminder)
+    elif message.text == "🔗Получить ссылку на запись":
+        games = fetch_admin_games()
+        if not games:
+            await message.answer("Нет доступных игр для записи.", reply_markup=admin_menu_keyboard())
+            return
+        builder = InlineKeyboardBuilder()
+        for game_id, name, date in games:
+            builder.button(text=f"{display_game_date(date)} {name}", callback_data=f"share_game_{game_id}")
+        builder.button(text="🔙Назад", callback_data="share_game_back")
+        builder.adjust(1)
+        await message.answer("Для какой игры получить ссылку?", reply_markup=builder.as_markup())
+        await state.set_state(Form.admin_share_game_link)
     elif message.text == "📣Получить анонс":
         games = fetch_admin_games()
         if not games:
@@ -3398,6 +3437,39 @@ async def admin_reminder_games_handler(callback: types.CallbackQuery, state: FSM
         selected.add(game_id)
     await state.update_data(reminder_game_ids=list(selected))
     await callback.message.edit_reply_markup(reply_markup=telegram_reminder_games_keyboard(games, selected))
+    await callback.answer()
+
+
+@dp.callback_query(Form.admin_share_game_link, F.data.startswith("share_game_"))
+async def admin_share_game_link_callback(callback: types.CallbackQuery, state: FSMContext):
+    if not is_telegram_admin(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    if callback.data == "share_game_back":
+        await callback.message.edit_text("Возвращаюсь в админ-меню.")
+        await callback.message.answer("Админ-меню", reply_markup=admin_menu_keyboard())
+        await state.set_state(Form.admin_menu)
+        await callback.answer()
+        return
+    try:
+        game_id = int(callback.data.removeprefix("share_game_"))
+    except ValueError:
+        await callback.answer("Не удалось определить игру.", show_alert=True)
+        return
+    game = fetch_available_game(game_id)
+    if not game:
+        await callback.answer("Игра уже недоступна.", show_alert=True)
+        return
+    bot_user = await bot.get_me()
+    telegram_link = f"https://t.me/{bot_user.username}?start=game_{game_id}"
+    vk_link = f"https://vk.me/club{VK_GROUP_ID}?ref=game_{game_id}" if VK_GROUP_ID else "не настроена (не задан VK_GROUP_ID)"
+    await callback.message.edit_text(
+        f"Ссылки на запись на {display_game_date(game[1])} {game[0]}:\n"
+        f"Telegram: {telegram_link}\n"
+        f"ВКонтакте: {vk_link}"
+    )
+    await callback.message.answer("Админ-меню", reply_markup=admin_menu_keyboard())
+    await state.set_state(Form.admin_menu)
     await callback.answer()
 
 @dp.message(Form.admin_get_announcement)
@@ -5208,6 +5280,28 @@ async def handle_vk_message(vk_user_id: int, text: str, payload_raw=None):
         return
 
     if handle_vk_profile_step(internal_user_id, vk_user_id, normalized_text, command):
+        return
+
+    vk_ref = payload.get("ref") or payload.get("start")
+    if isinstance(vk_ref, str) and vk_ref.startswith("game_"):
+        try:
+            game_id = int(vk_ref.removeprefix("game_"))
+        except ValueError:
+            game_id = None
+        game = fetch_available_game(game_id) if game_id is not None else None
+        if not game:
+            send_vk_message(vk_user_id, "Игра не найдена или уже недоступна для записи.", vk_main_menu_keyboard(internal_user_id))
+            return
+        registration = execute_query(
+            "SELECT status FROM registrations WHERE user_id=%s AND game_id=%s",
+            (internal_user_id, game_id), fetchone=True,
+        )
+        is_registered = bool(registration and registration[0] == "registered")
+        send_vk_message(
+            vk_user_id,
+            f"Записаться на игру {game[0]}?\n{reminder_game_text(game[0], game[1])}",
+            vk_reminder_actions_keyboard(game_id, is_registered),
+        )
         return
 
     state = get_vk_state(internal_user_id)
