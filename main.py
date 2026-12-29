@@ -1235,10 +1235,11 @@ async def reminder_action_callback(callback: types.CallbackQuery):
         )
     if registration_success:
         await callback.message.answer(
-            build_registration_success_text(game_date, game_name)
-            + "\n\n"
-            + await format_user_participants_async(game_id, build_game_title(game_name, game_date)),
+            build_registration_success_text(game_date, game_name),
             reply_markup=late_button_keyboard(game_id),
+        )
+        await callback.message.answer(
+            await format_user_participants_async(game_id, build_game_title(game_name, game_date))
         )
         await callback.answer("Запись подтверждена! 😊")
     else:
@@ -3091,10 +3092,11 @@ async def register_game(message: types.Message, state: FSMContext):
         """, (internal_user_id, game_id))
         await unmark_late(internal_user_id, game_id)
         await message.answer(
-            build_registration_success_text(game_date, game_name)
-            + "\n\n"
-            + await format_user_participants_async(game_id, build_game_title(game_name, game_date)),
+            build_registration_success_text(game_date, game_name),
             reply_markup=late_button_keyboard(game_id)
+        )
+        await message.answer(
+            await format_user_participants_async(game_id, build_game_title(game_name, game_date))
         )
         ud = execute_query("SELECT first_name, last_name, mafia_nick FROM users WHERE user_id=%s", (internal_user_id,), fetchone=True)
         if ud:
@@ -3194,10 +3196,11 @@ async def callback_thinking_reminder_yes(callback: types.CallbackQuery, state: F
 
     await unmark_late(user_id, game_id)
     await callback.message.answer(
-        build_registration_success_text(game_date, game_name)
-        + "\n\n"
-        + await format_user_participants_async(game_id, build_game_title(game_name, game_date)),
+        build_registration_success_text(game_date, game_name),
         reply_markup=late_button_keyboard(game_id)
+    )
+    await callback.message.answer(
+        await format_user_participants_async(game_id, build_game_title(game_name, game_date))
     )
     await callback.answer("Запись подтверждена!😊")
     await callback.message.edit_reply_markup(reply_markup=None)
@@ -3314,10 +3317,11 @@ async def callback_reg(callback: types.CallbackQuery, state: FSMContext):
 
     await unmark_late(user_id, game_id)
     await callback.message.answer(
-        build_registration_success_text(game_date, game_name)
-        + "\n\n"
-        + await format_user_participants_async(game_id, build_game_title(game_name, game_date)),
+        build_registration_success_text(game_date, game_name),
         reply_markup=late_button_keyboard(game_id)
+    )
+    await callback.message.answer(
+        await format_user_participants_async(game_id, build_game_title(game_name, game_date))
     )
 
     await callback.answer("Запись подтверждена!😊")
@@ -4461,11 +4465,7 @@ async def handle_vk_registration(internal_user_id: int, game_id: int):
     if user_row:
         await notify_admin(f"Новая запись: {user_row[0]} {user_row[1]} ({user_row[2]}) на {display_game_date(game_date)} {game_name}")
 
-    return (
-        build_registration_success_text(game_date, game_name)
-        + "\n\n"
-        + await format_user_participants_async(game_id, build_game_title(game_name, game_date))
-    )
+    return build_registration_success_text(game_date, game_name)
 
 
 async def handle_vk_mark_late(internal_user_id: int, game_id: int):
@@ -5381,6 +5381,11 @@ async def handle_vk_message(vk_user_id: int, text: str, payload_raw=None):
         response = await handle_vk_registration(internal_user_id, selected_game[0])
         keyboard = vk_late_button_keyboard(selected_game[0]) if response.startswith("Ты успешно записался на игру") else vk_main_menu_keyboard(internal_user_id)
         send_vk_message(vk_user_id, response, keyboard)
+        if response.startswith("Ты успешно записался на игру"):
+            send_vk_message(
+                vk_user_id,
+                await format_user_participants_async(selected_game[0], build_game_title(selected_game[1], selected_game[2])),
+            )
         clear_vk_state(internal_user_id)
         return
 
@@ -5475,6 +5480,10 @@ async def handle_vk_message(vk_user_id: int, text: str, payload_raw=None):
             response = await handle_vk_registration(internal_user_id, game_id)
             keyboard = vk_late_button_keyboard(game_id) if response.startswith("Ты успешно записался на игру") else vk_main_menu_keyboard(internal_user_id)
             send_vk_message(vk_user_id, response, keyboard)
+            if response.startswith("Ты успешно записался на игру"):
+                game = fetch_available_game(game_id)
+                if game:
+                    send_vk_message(vk_user_id, await format_user_participants_async(game_id, build_game_title(game[0], game[1])))
             return
 
         if command == "thinking_reminder_no":
@@ -5517,6 +5526,10 @@ async def handle_vk_message(vk_user_id: int, text: str, payload_raw=None):
             response = await handle_vk_registration(internal_user_id, game_id)
             keyboard = vk_late_button_keyboard(game_id) if response.startswith("Ты успешно записался на игру") else vk_main_menu_keyboard(internal_user_id)
             send_vk_message(vk_user_id, response, keyboard)
+            if response.startswith("Ты успешно записался на игру"):
+                game = fetch_available_game(game_id)
+                if game:
+                    send_vk_message(vk_user_id, await format_user_participants_async(game_id, build_game_title(game[0], game[1])))
             return
 
         if command == "reminder_cancel":
