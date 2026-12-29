@@ -369,6 +369,21 @@ def get_player_of_month_id(game_id: int = None):
             holders[title_key] = int(value)
         except (TypeError, ValueError):
             logging.warning("Некорректный титул игрока %s в settings: %r", key, value)
+    try:
+        today = datetime.datetime.now(ZoneInfo("Europe/Moscow")).date()
+        birthday_rows = execute_query(
+            "SELECT user_id, birth_date FROM users WHERE birth_date IS NOT NULL",
+            fetch=True,
+        ) or []
+        birthday_holders = {
+            int(user_id)
+            for user_id, birth_date in birthday_rows
+            if any(birthday_reminder_due(birth_date, today, days) for days in range(4))
+        }
+        if birthday_holders:
+            holders["birthday"] = birthday_holders
+    except Exception:
+        logging.exception("Не удалось определить именинников")
     return holders
 
 
@@ -1211,9 +1226,18 @@ async def reminder_action_callback(callback: types.CallbackQuery):
     await callback.message.edit_reply_markup(
         reply_markup=reminder_action_rows(callback.message.reply_markup, game_id, next_actions)
     )
+    if action == "think":
+        await callback.message.answer(
+            answer
+            + "\n\n"
+            + await format_user_participants_async(game_id, build_game_title(game_name, game_date)),
+            reply_markup=main_menu_keyboard(callback.from_user.id),
+        )
     if registration_success:
         await callback.message.answer(
-            build_registration_success_text(game_date, game_name),
+            build_registration_success_text(game_date, game_name)
+            + "\n\n"
+            + await format_user_participants_async(game_id, build_game_title(game_name, game_date)),
             reply_markup=late_button_keyboard(game_id),
         )
         await callback.answer("Запись подтверждена! 😊")
@@ -1878,6 +1902,8 @@ async def admin_menu_handler(message: types.Message, state: FSMContext):
             return
         builder = InlineKeyboardBuilder()
         for key, title in PLAYER_TITLES.items():
+            if key == "birthday":
+                continue
             builder.button(text=title, callback_data=f"player_title_{key}")
         builder.button(text="🔙 Назад", callback_data="player_title_back")
         builder.adjust(1)
@@ -3065,7 +3091,9 @@ async def register_game(message: types.Message, state: FSMContext):
         """, (internal_user_id, game_id))
         await unmark_late(internal_user_id, game_id)
         await message.answer(
-            build_registration_success_text(game_date, game_name),
+            build_registration_success_text(game_date, game_name)
+            + "\n\n"
+            + await format_user_participants_async(game_id, build_game_title(game_name, game_date)),
             reply_markup=late_button_keyboard(game_id)
         )
         ud = execute_query("SELECT first_name, last_name, mafia_nick FROM users WHERE user_id=%s", (internal_user_id,), fetchone=True)
@@ -3166,7 +3194,9 @@ async def callback_thinking_reminder_yes(callback: types.CallbackQuery, state: F
 
     await unmark_late(user_id, game_id)
     await callback.message.answer(
-        build_registration_success_text(game_date, game_name),
+        build_registration_success_text(game_date, game_name)
+        + "\n\n"
+        + await format_user_participants_async(game_id, build_game_title(game_name, game_date)),
         reply_markup=late_button_keyboard(game_id)
     )
     await callback.answer("Запись подтверждена!😊")
@@ -3196,7 +3226,12 @@ async def callback_thinking_reminder_no(callback: types.CallbackQuery, state: FS
 @dp.callback_query(F.data.startswith("thinkrem_still_"))
 async def callback_thinking_reminder_still(callback: types.CallbackQuery, state: FSMContext):
     user_id = telegram_internal_user_id(callback.from_user)
-    await callback.message.answer("Хорошо, оставили отметку «думаю» без изменений.", reply_markup=main_menu_keyboard(user_id))
+    game_id = int(callback.data.split("_")[2])
+    game = fetch_available_game(game_id)
+    response = "Хорошо, оставили отметку «думаю» без изменений."
+    if game:
+        response += "\n\n" + await format_user_participants_async(game_id, build_game_title(game[0], game[1]))
+    await callback.message.answer(response, reply_markup=main_menu_keyboard(user_id))
     await callback.answer("Оставили без изменений")
     await callback.message.edit_reply_markup(reply_markup=None)
     await state.set_state(Form.menu)
@@ -3214,7 +3249,12 @@ async def callback_think(callback: types.CallbackQuery):
     # Сохраняем игрока в БД как думающего
     newly_marked = await mark_thinking(user_id, game_id)
 
-    await callback.answer("Запомнили☺️. Будем ждать твое решение.", show_alert=True)
+    await callback.message.answer(
+        "Запомнили☺️. Будем ждать твое решение.\n\n"
+        + await format_user_participants_async(game_id, build_game_title(game[0], game[1])),
+        reply_markup=main_menu_keyboard(callback.from_user.id),
+    )
+    await callback.answer("Запомнили☺️. Будем ждать твое решение.")
     await callback.message.edit_reply_markup(reply_markup=None)
 
     # Notify admin
@@ -3274,7 +3314,9 @@ async def callback_reg(callback: types.CallbackQuery, state: FSMContext):
 
     await unmark_late(user_id, game_id)
     await callback.message.answer(
-        build_registration_success_text(game_date, game_name),
+        build_registration_success_text(game_date, game_name)
+        + "\n\n"
+        + await format_user_participants_async(game_id, build_game_title(game_name, game_date)),
         reply_markup=late_button_keyboard(game_id)
     )
 
@@ -4419,7 +4461,11 @@ async def handle_vk_registration(internal_user_id: int, game_id: int):
     if user_row:
         await notify_admin(f"Новая запись: {user_row[0]} {user_row[1]} ({user_row[2]}) на {display_game_date(game_date)} {game_name}")
 
-    return build_registration_success_text(game_date, game_name)
+    return (
+        build_registration_success_text(game_date, game_name)
+        + "\n\n"
+        + await format_user_participants_async(game_id, build_game_title(game_name, game_date))
+    )
 
 
 async def handle_vk_mark_late(internal_user_id: int, game_id: int):
@@ -5436,7 +5482,11 @@ async def handle_vk_message(vk_user_id: int, text: str, payload_raw=None):
             send_vk_message(vk_user_id, response, vk_main_menu_keyboard(internal_user_id))
             return
 
-        send_vk_message(vk_user_id, "Хорошо, оставили отметку «думаю» без изменений.", vk_main_menu_keyboard(internal_user_id))
+        game = fetch_available_game(game_id)
+        response = "Хорошо, оставили отметку «думаю» без изменений."
+        if game:
+            response += "\n\n" + await format_user_participants_async(game_id, build_game_title(game[0], game[1]))
+        send_vk_message(vk_user_id, response, vk_main_menu_keyboard(internal_user_id))
         return
 
     if command == "reminder_select":
@@ -5488,7 +5538,12 @@ async def handle_vk_message(vk_user_id: int, text: str, payload_raw=None):
             user_row = execute_query("SELECT first_name, last_name, mafia_nick FROM users WHERE user_id=%s", (internal_user_id,), fetchone=True)
             if newly_marked and game and user_row:
                 await notify_admin(f"🤔Игрок думает: {user_row[0]} {user_row[1]} ({user_row[2]}) на {game[1]} {game[0]}")
-            send_vk_message(vk_user_id, "Запомнили☺️. Будем ждать твое решение.", vk_main_menu_keyboard(internal_user_id))
+            send_vk_message(
+                vk_user_id,
+                "Запомнили☺️. Будем ждать твое решение.\n\n"
+                + await format_user_participants_async(game_id, build_game_title(game[0], game[1])),
+                vk_main_menu_keyboard(internal_user_id),
+            )
             return
 
         execute_query(
